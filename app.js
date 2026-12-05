@@ -1,0 +1,1298 @@
+const STORAGE_KEY = "study-tracker:v1";
+const PALETTE = [
+  "#6366f1", "#14b8a6", "#f59e0b", "#f43f5e",
+  "#3b82f6", "#a855f7", "#65a30d", "#f97316"
+];
+const MAX_UNDO = 100;
+
+const appRoot = document.getElementById("app");
+const toastRoot = document.getElementById("toast-root");
+const manageDialog = document.getElementById("manage-dialog");
+const manageContent = document.getElementById("manage-content");
+const dayDialog = document.getElementById("day-dialog");
+const dayContent = document.getElementById("day-content");
+const importInput = document.getElementById("import-input");
+
+const ui = {
+  tab: readTab(),
+  dashboardFilter: "all",
+  editingCourseId: null,
+  editingName: "",
+  editingColor: null,
+  newCourseName: "",
+  newCourseColor: PALETTE[0],
+  manageError: null,
+  dayDate: null
+};
+
+let storageFailed = false;
+let data = loadData();
+let undoStack = [];
+let redoStack = [];
+let toastTimer = null;
+let lastDayKey = todayKey();
+
+ui.newCourseColor = nextColor();
+
+/* Date and format helpers */
+
+function dateKey(date) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function parseDateKey(key) {
+  const [year, month, day] = key.split("-").map(Number);
+  return new Date(year, month - 1, day);
+}
+
+function addDays(date, amount) {
+  const next = new Date(date);
+  next.setDate(next.getDate() + amount);
+  next.setHours(0, 0, 0, 0);
+  return next;
+}
+
+function todayKey() {
+  return dateKey(new Date());
+}
+
+function isValidDateKey(key) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(key))) return false;
+  return dateKey(parseDateKey(key)) === key;
+}
+
+function formatMinutes(minutes) {
+  const rounded = Math.round(minutes);
+  const hours = Math.floor(rounded / 60);
+  const rest = rounded % 60;
+  if (hours === 0) return `${rest}m`;
+  if (rest === 0) return `${hours}h`;
+  return `${hours}h ${rest}m`;
+}
+
+function formatDuration(blocks) {
+  return formatMinutes(blocks * 30);
+}
+
+function formatDateLong(date) {
+  const options = { weekday: "long", month: "long", day: "numeric" };
+  if (date.getFullYear() !== new Date().getFullYear()) options.year = "numeric";
+  return new Intl.DateTimeFormat(undefined, options).format(date);
+}
+
+function formatDateShort(key) {
+  const date = parseDateKey(key);
+  const options = { weekday: "short", month: "short", day: "numeric" };
+  if (date.getFullYear() !== new Date().getFullYear()) options.year = "numeric";
+  return new Intl.DateTimeFormat(undefined, options).format(date);
+}
+
+function formatWeekdayShort(key) {
+  return new Intl.DateTimeFormat(undefined, { weekday: "short" }).format(parseDateKey(key));
+}
+
+function formatDayNumber(key) {
+  return parseDateKey(key).getDate();
+}
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (character) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
+  })[character]);
+}
+
+function isHexColor(value) {
+  return /^#[0-9a-f]{6}$/i.test(String(value || ""));
+}
+
+/* Course and block helpers */
+
+function emptyData() {
+  return { version: 1, courses: [], days: {} };
+}
+
+function sortByCreated(a, b) {
+  return (a.createdAt || 0) - (b.createdAt || 0) || a.name.localeCompare(b.name);
+}
+
+function activeCourses() {
+  return data.courses.filter((course) => course.status === "active").sort(sortByCreated);
+}
+
+function archivedCourses() {
+  return data.courses.filter((course) => course.status === "archived").sort(sortByCreated);
+}
+
+function courseById(courseId) {
+  return data.courses.find((course) => course.id === courseId);
+}
+
+function countsFor(date) {
+  return data.days[date] || {};
+}
+
+function countFor(date, courseId) {
+  return countsFor(date)[courseId] || 0;
+}
+
+function dayBlocks(date) {
+  const counts = data.days[date];
+  if (!counts) return 0;
+  return Object.values(counts).reduce((sum, count) => sum + count, 0);
+}
+
+function courseBlocks(courseId) {
+  return Object.values(data.days).reduce((sum, counts) => sum + (counts[courseId] || 0), 0);
+}
+
+function courseBlocksInRange(courseId, keys) {
+  return keys.reduce((sum, key) => sum + countFor(key, courseId), 0);
+}
+
+function addBlock(date, courseId) {
+  if (!courseById(courseId)) return false;
+  if (!data.days[date]) data.days[date] = {};
+  data.days[date][courseId] = (data.days[date][courseId] || 0) + 1;
+  return true;
+}
+
+function removeBlock(date, courseId) {
+  const counts = data.days[date];
+  if (!counts || !counts[courseId]) return false;
+  counts[courseId] -= 1;
+  if (counts[courseId] === 0) delete counts[courseId];
+  if (Object.keys(counts).length === 0) delete data.days[date];
+  return true;
+}
+
+function clearDay(date) {
+  if (!data.days[date]) return false;
+  delete data.days[date];
+  return true;
+}
+
+function addCourse(name, color) {
+  data.courses.push({
+    id: makeId(),
+    name,
+    color,
+    status: "active",
+    createdAt: Date.now()
+  });
+  return true;
+}
+
+function updateCourse(courseId, name, color) {
+  const course = courseById(courseId);
+  if (!course) return false;
+  if (course.name === name && course.color === color) return false;
+  course.name = name;
+  course.color = color;
+  return true;
+}
+
+function setCourseStatus(courseId, status) {
+  const course = courseById(courseId);
+  if (!course || course.status === status) return false;
+  course.status = status;
+  return true;
+}
+
+function deleteCourse(courseId) {
+  if (courseBlocks(courseId) > 0) return false;
+  const index = data.courses.findIndex((course) => course.id === courseId);
+  if (index === -1) return false;
+  data.courses.splice(index, 1);
+  return true;
+}
+
+function makeId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `course_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function nextColor() {
+  const used = new Set(data.courses.map((course) => String(course.color).toLowerCase()));
+  return PALETTE.find((color) => !used.has(color.toLowerCase())) || PALETTE[data.courses.length % PALETTE.length];
+}
+
+function lastNDays(count) {
+  const now = new Date();
+  return Array.from({ length: count }, (_, index) =>
+    dateKey(addDays(now, index - (count - 1)))
+  );
+}
+
+function lastNDaysDesc(count) {
+  const now = new Date();
+  return Array.from({ length: count }, (_, index) =>
+    dateKey(addDays(now, -index))
+  );
+}
+
+function historyKeys() {
+  const keys = new Set(lastNDaysDesc(14));
+  Object.keys(data.days).forEach((key) => {
+    if (isValidDateKey(key)) keys.add(key);
+  });
+  return [...keys].sort().reverse();
+}
+
+function currentStreak() {
+  const today = todayKey();
+  const startOffset = dayBlocks(today) > 0 ? 0 : 1;
+  let streak = 0;
+  for (let index = startOffset; index < 36500; index += 1) {
+    const key = dateKey(addDays(new Date(), -index));
+    if (dayBlocks(key) > 0) streak += 1;
+    else break;
+  }
+  return streak;
+}
+
+function totalBlocks() {
+  return Object.values(data.days).reduce((sum, counts) =>
+    sum + Object.values(counts).reduce((daySum, count) => daySum + count, 0), 0);
+}
+
+/* Persistence */
+
+function sanitizeData(input) {
+  if (!input || typeof input !== "object") return emptyData();
+
+  const courses = [];
+  const seenNames = new Set();
+  const seenIds = new Set();
+  const sourceCourses = Array.isArray(input.courses) ? input.courses : [];
+
+  sourceCourses.forEach((rawCourse, index) => {
+    if (!rawCourse || typeof rawCourse !== "object") return;
+    const name = normalizeCourseName(rawCourse.name);
+    if (!name || seenNames.has(name.toLowerCase())) return;
+    seenNames.add(name.toLowerCase());
+
+    const rawId = typeof rawCourse.id === "string" ? rawCourse.id : "";
+    let id = /^[A-Za-z0-9_-]{1,80}$/.test(rawId) ? rawId : makeId();
+    if (seenIds.has(id)) id = makeId();
+    seenIds.add(id);
+
+    courses.push({
+      id,
+      name,
+      color: isHexColor(rawCourse.color) ? rawCourse.color : PALETTE[index % PALETTE.length],
+      status: rawCourse.status === "archived" ? "archived" : "active",
+      createdAt: Number.isFinite(rawCourse.createdAt) ? rawCourse.createdAt : Date.now() + index
+    });
+  });
+
+  const courseIds = new Set(courses.map((course) => course.id));
+  const days = {};
+  const sourceDays = input.days && typeof input.days === "object" ? input.days : {};
+
+  Object.entries(sourceDays).forEach(([key, counts]) => {
+    if (!isValidDateKey(key) || !counts || typeof counts !== "object") return;
+    const clean = {};
+    Object.entries(counts).forEach(([courseId, rawCount]) => {
+      if (!courseIds.has(courseId)) return;
+      const count = Math.max(0, Math.floor(Number(rawCount)));
+      if (count > 0) clean[courseId] = count;
+    });
+    if (Object.keys(clean).length > 0) days[key] = clean;
+  });
+
+  return { version: 1, courses, days };
+}
+
+function loadData() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return emptyData();
+    return sanitizeData(JSON.parse(raw));
+  } catch (error) {
+    storageFailed = true;
+    return emptyData();
+  }
+}
+
+function persist() {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    storageFailed = false;
+  } catch (error) {
+    storageFailed = true;
+  }
+}
+
+function cloneData() {
+  return JSON.parse(JSON.stringify(data));
+}
+
+/* Undo, redo, toast */
+
+function commit(label, mutate) {
+  const before = cloneData();
+  const changed = mutate();
+  if (!changed) return false;
+
+  undoStack.push({ data: before, label });
+  if (undoStack.length > MAX_UNDO) undoStack.shift();
+  redoStack = [];
+  persist();
+  renderAll();
+  showToast(label);
+  return true;
+}
+
+function undo() {
+  const entry = undoStack.pop();
+  if (!entry) return;
+  redoStack.push({ data: cloneData(), label: entry.label });
+  data = entry.data;
+  persist();
+  renderAll();
+  showToast(`Undid: ${entry.label.toLowerCase()}`);
+}
+
+function redo() {
+  const entry = redoStack.pop();
+  if (!entry) return;
+  undoStack.push({ data: cloneData(), label: entry.label });
+  data = entry.data;
+  persist();
+  renderAll();
+  showToast(`Redid: ${entry.label.toLowerCase()}`);
+}
+
+function showToast(message) {
+  renderToast(message, true);
+}
+
+function showNotice(message) {
+  renderToast(message, false);
+}
+
+function renderToast(message, showActions) {
+  window.clearTimeout(toastTimer);
+  const canUndo = showActions && undoStack.length > 0;
+  const canRedo = showActions && redoStack.length > 0;
+  toastRoot.innerHTML = `
+    <div class="toast" role="status">
+      <span>${escapeHtml(message)}</span>
+      <div class="toast-actions">
+        ${canUndo ? `<button data-action="undo">Undo</button>` : ""}
+        ${canRedo ? `<button data-action="redo">Redo</button>` : ""}
+        <button class="toast-dismiss" data-action="dismiss-toast" aria-label="Dismiss">×</button>
+      </div>
+    </div>
+  `;
+  toastTimer = window.setTimeout(() => {
+    toastRoot.innerHTML = "";
+  }, 7000);
+}
+
+function dismissToast() {
+  window.clearTimeout(toastTimer);
+  toastRoot.innerHTML = "";
+}
+
+/* App rendering */
+
+function readTab() {
+  return new URLSearchParams(window.location.search).get("tab") === "dashboard" ? "dashboard" : "today";
+}
+
+function setTab(tab) {
+  ui.tab = tab;
+  try {
+    const url = new URL(window.location.href);
+    url.searchParams.set("tab", tab);
+    window.history.replaceState(null, "", url);
+  } catch (error) {
+    // The tab still changes if the URL cannot be updated.
+  }
+  renderApp();
+}
+
+function renderAll() {
+  renderApp();
+  if (manageDialog.open) renderManageDialog();
+  if (dayDialog.open) renderDayDialog();
+}
+
+function renderApp() {
+  const warning = storageFailed
+    ? `<div class="storage-warning">Changes are not being saved to this browser. Export a backup when possible.</div>`
+    : "";
+  appRoot.innerHTML = `
+    ${renderHeader()}
+    ${warning}
+    <main class="shell">${ui.tab === "today" ? renderToday() : renderDashboard()}</main>
+  `;
+}
+
+function renderHeader() {
+  const tab = (key, label) => `
+    <button class="tab ${ui.tab === key ? "is-active" : ""}" data-action="tab" data-tab="${key}">${label}</button>
+  `;
+  return `
+    <header class="app-header">
+      <div class="brand"><span class="brand-mark">30</span><span>Study Tracker</span></div>
+      <nav class="tabs" aria-label="Views">${tab("today", "Today")}${tab("dashboard", "Dashboard")}</nav>
+    </header>
+  `;
+}
+
+function renderToday() {
+  const key = todayKey();
+  const active = activeCourses();
+  const archivedToday = archivedCourses().filter((course) => countFor(key, course.id) > 0);
+  const rows = [...active, ...archivedToday];
+
+  return `
+    <div class="layout">
+      ${renderSidebar("today", key)}
+      <section class="main">
+        <div class="page-head">
+          <div><div class="eyebrow">Today</div><h1>Course ledger</h1></div>
+          <div class="date-label">${formatDateLong(parseDateKey(key))}</div>
+        </div>
+        ${data.courses.length === 0
+          ? renderEmptyNoCourses()
+          : rows.length === 0
+            ? renderEmptyNoActive()
+            : renderTodayLedger(rows, countsFor(key), dayBlocks(key), key)}
+        <section class="panel">
+          <div class="panel-head"><h2>Recent days</h2><button class="text-button" data-action="tab" data-tab="dashboard">Open dashboard →</button></div>
+          ${renderRecentDays(7)}
+        </section>
+      </section>
+    </div>
+  `;
+}
+
+function renderSidebar(mode, key) {
+  const keys = mode === "today" ? [key] : lastNDays(7);
+  const total = keys.reduce((sum, day) => sum + dayBlocks(day), 0);
+  const courses = activeCourses();
+  const label = mode === "today" ? "Today" : "Last 7 days";
+
+  return `
+    <aside class="sidebar">
+      <div class="summary">
+        <span class="eyebrow">${label}</span>
+        <strong>${formatDuration(total)}</strong>
+        <span class="summary-sub">${total} ${total === 1 ? "block" : "blocks"}</span>
+      </div>
+
+      <div class="sidebar-section">
+        <div class="sidebar-label">Active courses</div>
+        ${courses.length === 0
+          ? `<p class="empty-inline">No active courses.</p>`
+          : `<div class="course-list">
+              ${courses.map((course) => {
+                const count = mode === "today"
+                  ? countFor(key, course.id)
+                  : courseBlocksInRange(course.id, keys);
+                return `
+                  <div class="course-row">
+                    <div class="course-name" title="${escapeHtml(course.name)}"><span class="dot" style="background:${course.color}"></span><span>${escapeHtml(course.name)}</span></div>
+                    <div class="course-count">${count}</div>
+                    ${mode === "today"
+                      ? `<div class="course-actions">
+                          <button class="button small" data-action="remove-block" data-course-id="${course.id}" aria-label="Remove one ${escapeHtml(course.name)} block" ${count === 0 ? "disabled" : ""}>−30m</button>
+                          <button class="button small" data-action="log-block" data-course-id="${course.id}" aria-label="Add one ${escapeHtml(course.name)} block">+30m</button>
+                        </div>`
+                      : `<span></span>`}
+                  </div>
+                `;
+              }).join("")}
+            </div>`}
+      </div>
+
+      <button class="button manage-button" data-action="open-manage">Manage courses</button>
+      <p class="hint">${mode === "today"
+        ? "Each button adds or removes one 30-minute block. ⌘Z / Ctrl+Z undoes."
+        : "Course totals for the last 7 days. Log blocks from Today."}</p>
+    </aside>
+  `;
+}
+
+function renderTodayLedger(rows, counts, total, key) {
+  return `
+    <section class="panel flush">
+      <table class="ledger">
+        <thead>
+          <tr><th>Course</th><th>Blocks</th><th>Time</th><th>Share</th><th>Log</th></tr>
+        </thead>
+        <tbody>
+          ${rows.map((course) => {
+            const count = counts[course.id] || 0;
+            const percent = total > 0 ? Math.round((count / total) * 100) : 0;
+            const archived = course.status === "archived";
+            return `
+              <tr>
+                <td><span class="dot" style="background:${course.color}"></span>${escapeHtml(course.name)}${archived ? `<span class="badge">Archived</span>` : ""}</td>
+                <td>${count}</td>
+                <td>${formatDuration(count)}</td>
+                <td><span class="inline-bar"><span style="width:${percent}%;background:${course.color}"></span></span><span class="muted">${percent}%</span></td>
+                <td>${archived
+                  ? `<button class="text-button" data-action="open-day" data-date="${key}">Edit day</button>`
+                  : `<div class="course-actions">
+                      <button class="button small" data-action="remove-block" data-course-id="${course.id}" aria-label="Remove one ${escapeHtml(course.name)} block" ${count === 0 ? "disabled" : ""}>−30m</button>
+                      <button class="button small" data-action="log-block" data-course-id="${course.id}" aria-label="Add one ${escapeHtml(course.name)} block">+30m</button>
+                    </div>`}</td>
+              </tr>
+            `;
+          }).join("")}
+          <tr class="ledger-total">
+            <td>Total</td><td>${total}</td><td>${formatDuration(total)}</td><td>100%</td><td></td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+  `;
+}
+
+function renderRecentDays(count) {
+  return `
+    <div class="mini-days">
+      ${lastNDays(count).map((key) => {
+        const total = dayBlocks(key);
+        return `
+          <button class="mini-day ${key === todayKey() ? "is-today" : ""}" data-action="open-day" data-date="${key}">
+            <span class="mini-day-name">${formatWeekdayShort(key)}</span>
+            <span class="mini-day-value">${formatDuration(total)}</span>
+            <span class="mini-day-blocks">${total} ${total === 1 ? "block" : "blocks"}</span>
+          </button>
+        `;
+      }).join("")}
+    </div>
+  `;
+}
+
+function renderDashboard() {
+  const keys7 = lastNDays(7);
+  const total7 = keys7.reduce((sum, key) => sum + dayBlocks(key), 0);
+  const total28 = lastNDays(28).reduce((sum, key) => sum + dayBlocks(key), 0);
+  const averageMinutes = (total7 * 30) / 7;
+  const streak = currentStreak();
+
+  return `
+    <div class="layout">
+      ${renderSidebar("dashboard")}
+      <section class="main">
+        <div class="page-head">
+          <div><div class="eyebrow">Dashboard</div><h1>Study overview</h1></div>
+          <p class="muted">A ledger of recent days, a four-week heatmap, and a course breakdown that can be filtered by status.</p>
+        </div>
+
+        ${data.courses.length === 0 ? renderEmptyNoCourses() : `
+          <div class="stat-grid">
+            <div class="stat-card"><span>Last 7 days</span><strong>${formatDuration(total7)}</strong><small>${total7} blocks</small></div>
+            <div class="stat-card"><span>Last 28 days</span><strong>${formatDuration(total28)}</strong><small>${total28} blocks</small></div>
+            <div class="stat-card"><span>Daily average</span><strong>${formatMinutes(averageMinutes)}</strong><small>per day, last 7 days</small></div>
+            <div class="stat-card"><span>Current streak</span><strong>${streak} ${streak === 1 ? "day" : "days"}</strong><small>with at least one block</small></div>
+          </div>
+
+          <section class="panel">
+            <div class="panel-head"><h2>Last 28 days</h2><span class="muted">Click a day to edit</span></div>
+            ${renderHeatmap(28)}
+          </section>
+
+          <section class="panel">
+            ${renderCourseBreakdown()}
+          </section>
+
+          <section class="panel">
+            <div class="panel-head"><h2>History</h2><span class="muted">All recorded days · click to edit</span></div>
+            <div class="history-scroll">${renderHistory()}</div>
+          </section>
+        `}
+      </section>
+    </div>
+  `;
+}
+
+function renderHeatmap(count) {
+  const keys = lastNDays(count);
+  const max = Math.max(1, ...keys.map((key) => dayBlocks(key)));
+  return `
+    <div class="heatmap">
+      ${keys.map((key) => {
+        const total = dayBlocks(key);
+        const percent = total > 0 ? Math.max(8, (total / max) * 100) : 0;
+        return `
+          <button class="heatmap-cell ${key === todayKey() ? "is-today" : ""}" data-action="open-day" data-date="${key}" title="${formatDateShort(key)}: ${formatDuration(total)}">
+            <span class="heatmap-fill" style="height:${percent}%;background:var(--accent);opacity:${total > 0 ? 0.12 + 0.52 * (total / max) : 0}"></span>
+            <span class="heatmap-day">${formatDayNumber(key)}</span>
+            <span class="heatmap-count">${total ? `${total} blk` : ""}</span>
+          </button>
+        `;
+      }).join("")}
+    </div>
+    <div class="heatmap-legend">Less <span></span><span></span><span></span><span></span> More</div>
+  `;
+}
+
+function renderCourseBreakdown() {
+  const keys = lastNDays(28);
+  let courses = data.courses
+    .map((course) => ({ ...course, blocks: courseBlocksInRange(course.id, keys) }))
+    .filter((course) => course.blocks > 0);
+
+  if (ui.dashboardFilter === "active") courses = courses.filter((course) => course.status === "active");
+  if (ui.dashboardFilter === "archived") courses = courses.filter((course) => course.status === "archived");
+  courses.sort((a, b) => b.blocks - a.blocks || a.name.localeCompare(b.name));
+
+  const total = courses.reduce((sum, course) => sum + course.blocks, 0);
+  const filterButton = (value, label) => `
+    <button class="${ui.dashboardFilter === value ? "is-active" : ""}" data-action="filter-courses" data-filter="${value}">${label}</button>
+  `;
+
+  return `
+    <div class="panel-head">
+      <h2>By course</h2>
+      <div class="segmented" aria-label="Course status filter">${filterButton("all", "All")}${filterButton("active", "Active")}${filterButton("archived", "Archived")}</div>
+    </div>
+    <p class="hint" style="margin-top:-6px;margin-bottom:12px">Last 28 days${ui.dashboardFilter === "all" ? "" : ` · ${ui.dashboardFilter} courses only`}</p>
+    ${courses.length === 0
+      ? `<p class="empty-inline">No blocks in the last 28 days${ui.dashboardFilter === "archived" ? " for archived courses" : ""}.</p>`
+      : courses.map((course) => {
+        const percent = total > 0 ? (course.blocks / total) * 100 : 0;
+        return `
+          <div class="breakdown-row">
+            <div class="breakdown-name"><span class="dot" style="background:${course.color}"></span><span>${escapeHtml(course.name)}</span>${course.status === "archived" ? `<span class="badge">Archived</span>` : ""}</div>
+            <div class="breakdown-figures"><strong>${formatDuration(course.blocks)}</strong><span>${course.blocks} ${course.blocks === 1 ? "block" : "blocks"}</span></div>
+            <div class="bar-track"><div class="bar-fill" style="width:${percent}%;background:${course.color}"></div></div>
+          </div>
+        `;
+      }).join("")}
+  `;
+}
+
+function renderHistory() {
+  return `
+    <div class="history-table">
+      ${historyKeys().map((key) => {
+        const total = dayBlocks(key);
+        const counts = countsFor(key);
+        const studied = data.courses.filter((course) => (counts[course.id] || 0) > 0);
+        return `
+          <button class="history-row" data-action="open-day" data-date="${key}">
+            <span class="history-date">${formatDateShort(key)}${key === todayKey() ? " · Today" : ""}</span>
+            <span class="history-courses">
+              ${studied.length > 0
+                ? studied.map((course) => `<span class="history-course"><span class="dot" style="background:${course.color}"></span>${counts[course.id] || 0}</span>`).join("")
+                : `<span class="muted">No blocks</span>`}
+            </span>
+            <span class="history-total">${formatDuration(total)}</span>
+            <span class="history-edit">Edit</span>
+          </button>
+        `;
+      }).join("")}
+    </div>
+  `;
+}
+
+function renderEmptyNoCourses() {
+  return `
+    <section class="panel empty-state">
+      <div class="empty-mark">+</div>
+      <h2>Start with a course</h2>
+      <p>Add the courses you study, then log completed 30-minute blocks. Everything stays in this browser.</p>
+      <button class="button primary" data-action="open-manage">Add your first course</button>
+    </section>
+  `;
+}
+
+function renderEmptyNoActive() {
+  return `
+    <section class="panel empty-state">
+      <div class="empty-mark">0</div>
+      <h2>No active courses</h2>
+      <p>Restore an archived course or add a new one to start logging study blocks.</p>
+      <button class="button primary" data-action="open-manage">Manage courses</button>
+    </section>
+  `;
+}
+
+/* Course manager */
+
+function normalizeCourseName(value) {
+  return String(value || "").trim().replace(/\s+/g, " ").slice(0, 40);
+}
+
+function courseNameTaken(name, exceptId) {
+  const lower = name.toLowerCase();
+  return data.courses.some((course) => course.id !== exceptId && course.name.toLowerCase() === lower);
+}
+
+function renderSwatches(selectedColor, mode) {
+  const action = mode === "edit" ? "pick-edit-color" : "pick-new-color";
+  return `
+    <div class="color-swatches" role="group" aria-label="Course colour">
+      ${PALETTE.map((color) => `
+        <button
+          type="button"
+          class="swatch ${color.toLowerCase() === String(selectedColor).toLowerCase() ? "is-selected" : ""}"
+          style="--swatch:${color}"
+          data-action="${action}"
+          data-color="${color}"
+          aria-label="Use colour ${color}"
+          aria-pressed="${color.toLowerCase() === String(selectedColor).toLowerCase()}"
+        ></button>
+      `).join("")}
+    </div>
+  `;
+}
+
+function manageErrorFor(scope) {
+  if (!ui.manageError || ui.manageError.scope !== scope) return "";
+  return `<p class="form-error">${escapeHtml(ui.manageError.message)}</p>`;
+}
+
+function renderManageDialog() {
+  const active = activeCourses();
+  const archived = archivedCourses();
+
+  manageContent.innerHTML = `
+    <div class="dialog-head">
+      <div>
+        <div class="eyebrow">Courses</div>
+        <h2>Manage courses</h2>
+      </div>
+      <button class="icon-button" data-action="close-manage" aria-label="Close">×</button>
+    </div>
+
+    <form class="add-course-form" data-form="add-course">
+      <label class="field-label" for="new-course-name">Add a course</label>
+      <div class="form-row">
+        <input
+          id="new-course-name"
+          data-field="new-course-name"
+          type="text"
+          maxlength="40"
+          autocomplete="off"
+          placeholder="e.g. Mathematics"
+          value="${escapeHtml(ui.newCourseName)}"
+        >
+        <button class="button primary" type="submit">Add course</button>
+      </div>
+      ${renderSwatches(ui.newCourseColor, "new")}
+      ${manageErrorFor("new")}
+    </form>
+
+    <section class="dialog-section">
+      <div class="dialog-section-head">
+        <h3>Active</h3>
+        <span class="muted">${active.length} ${active.length === 1 ? "course" : "courses"}</span>
+      </div>
+      ${active.length === 0
+        ? `<p class="empty-inline">No active courses. Add one above or restore an archived course.</p>`
+        : `<div class="course-manage-list">${active.map(renderCourseManageRow).join("")}</div>`}
+    </section>
+
+    <section class="dialog-section">
+      <div class="dialog-section-head">
+        <h3>Archived</h3>
+        <span class="muted">${archived.length} ${archived.length === 1 ? "course" : "courses"}</span>
+      </div>
+      ${archived.length === 0
+        ? `<p class="empty-inline">No archived courses. Archiving hides a course from new logging but keeps its history.</p>`
+        : `<div class="course-manage-list">${archived.map(renderCourseManageRow).join("")}</div>`}
+    </section>
+
+    <p class="hint">Courses with recorded blocks can be archived but not deleted. Archive keeps their history in the dashboard.</p>
+
+    <div class="dialog-foot">
+      <div class="data-actions">
+        <button class="button small" data-action="export-data">Export backup</button>
+        <button class="button small" data-action="import-data">Import backup</button>
+      </div>
+      <span class="muted">${totalBlocks()} blocks saved in this browser</span>
+    </div>
+  `;
+}
+
+function renderCourseManageRow(course) {
+  const blocks = courseBlocks(course.id);
+  const archived = course.status === "archived";
+
+  if (ui.editingCourseId === course.id) {
+    return `
+      <form class="edit-course-form" data-form="edit-course" data-course-id="${course.id}">
+        <div class="form-row">
+          <input
+            data-field="edit-course-name"
+            type="text"
+            maxlength="40"
+            autocomplete="off"
+            aria-label="Course name"
+            value="${escapeHtml(ui.editingName)}"
+          >
+          <button class="button primary small" type="submit">Save</button>
+          <button class="button small" type="button" data-action="cancel-edit">Cancel</button>
+        </div>
+        ${renderSwatches(ui.editingColor, "edit")}
+        ${manageErrorFor(course.id)}
+      </form>
+    `;
+  }
+
+  return `
+    <div class="course-manage-row">
+      <div class="course-manage-main">
+        <div class="course-manage-name">
+          <span class="dot" style="background:${course.color}"></span>
+          <span>${escapeHtml(course.name)}</span>
+          ${archived ? `<span class="badge">Archived</span>` : ""}
+        </div>
+        <div class="course-manage-meta">${blocks} ${blocks === 1 ? "block" : "blocks"} · ${formatDuration(blocks)}${blocks === 0 ? " · can be deleted" : ""}</div>
+      </div>
+      <div class="course-manage-actions">
+        <button class="button small" data-action="start-edit" data-course-id="${course.id}">Edit</button>
+        ${archived
+          ? `<button class="button small" data-action="restore-course" data-course-id="${course.id}">Restore</button>`
+          : `<button class="button small" data-action="archive-course" data-course-id="${course.id}">Archive</button>`}
+        ${blocks === 0
+          ? `<button class="button small danger" data-action="delete-course" data-course-id="${course.id}">Delete</button>`
+          : ""}
+      </div>
+    </div>
+  `;
+}
+
+function openManageDialog() {
+  ui.editingCourseId = null;
+  ui.editingName = "";
+  ui.editingColor = null;
+  ui.manageError = null;
+  ui.newCourseColor = nextColor();
+  renderManageDialog();
+  if (!manageDialog.open) manageDialog.showModal();
+  if (data.courses.length === 0) focusField("new-course-name");
+}
+
+function focusField(fieldName) {
+  window.requestAnimationFrame(() => {
+    const field = document.querySelector(`[data-field="${fieldName}"]`);
+    if (field) {
+      field.focus();
+      if (typeof field.select === "function") field.select();
+    }
+  });
+}
+
+function submitAddCourse() {
+  const name = normalizeCourseName(ui.newCourseName);
+  if (!name) {
+    ui.manageError = { scope: "new", message: "Give the course a name first." };
+    renderManageDialog();
+    focusField("new-course-name");
+    return;
+  }
+  if (courseNameTaken(name)) {
+    ui.manageError = { scope: "new", message: "That course name is already used." };
+    renderManageDialog();
+    focusField("new-course-name");
+    return;
+  }
+
+  const color = ui.newCourseColor;
+  const saved = commit("Course added", () => addCourse(name, color));
+  if (!saved) return;
+  ui.newCourseName = "";
+  ui.manageError = null;
+  ui.newCourseColor = nextColor();
+  renderManageDialog();
+  focusField("new-course-name");
+}
+
+function submitEditCourse(courseId) {
+  const course = courseById(courseId);
+  if (!course) return;
+
+  const name = normalizeCourseName(ui.editingName);
+  if (!name) {
+    ui.manageError = { scope: courseId, message: "Give the course a name first." };
+    renderManageDialog();
+    focusField("edit-course-name");
+    return;
+  }
+  if (courseNameTaken(name, courseId)) {
+    ui.manageError = { scope: courseId, message: "That course name is already used." };
+    renderManageDialog();
+    focusField("edit-course-name");
+    return;
+  }
+
+  const saved = commit("Course updated", () => updateCourse(courseId, name, ui.editingColor));
+  if (!saved) {
+    ui.editingCourseId = null;
+    ui.editingName = "";
+    ui.editingColor = null;
+    ui.manageError = null;
+    renderManageDialog();
+    return;
+  }
+  ui.editingCourseId = null;
+  ui.editingName = "";
+  ui.editingColor = null;
+  ui.manageError = null;
+  renderManageDialog();
+}
+
+/* Day editor */
+
+function openDayDialog(date) {
+  ui.dayDate = date;
+  renderDayDialog();
+  if (!dayDialog.open) dayDialog.showModal();
+}
+
+function renderDayDialog() {
+  const date = ui.dayDate;
+  if (!date) {
+    dayContent.innerHTML = "";
+    return;
+  }
+
+  const total = dayBlocks(date);
+  const active = activeCourses();
+  const archivedWithBlocks = archivedCourses().filter((course) => countFor(date, course.id) > 0);
+  const rows = [...active, ...archivedWithBlocks];
+
+  dayContent.innerHTML = `
+    <div class="dialog-head">
+      <div>
+        <div class="eyebrow">${date === todayKey() ? "Today" : "Study day"}</div>
+        <h2>${formatDateLong(parseDateKey(date))}</h2>
+      </div>
+      <button class="icon-button" data-action="close-day" aria-label="Close">×</button>
+    </div>
+
+    <div class="day-total">
+      <strong>${formatDuration(total)}</strong>
+      <span>${total} ${total === 1 ? "block" : "blocks"}</span>
+    </div>
+
+    <div class="day-list">
+      ${rows.length === 0
+        ? `<p class="empty-inline">No active courses. Add a course from Manage courses before logging blocks.</p>`
+        : rows.map((course) => {
+          const count = countFor(date, course.id);
+          const archived = course.status === "archived";
+          return `
+            <div class="day-row">
+              <div class="day-course">
+                <span class="dot" style="background:${course.color}"></span>
+                <span>${escapeHtml(course.name)}</span>
+                ${archived ? `<span class="badge">Archived</span>` : ""}
+              </div>
+              <div class="stepper">
+                <button class="step-button" data-action="day-dec" data-date="${date}" data-course-id="${course.id}" aria-label="Remove one ${escapeHtml(course.name)} block" ${count === 0 ? "disabled" : ""}>−</button>
+                <span class="step-value">${count}</span>
+                <button class="step-button" data-action="day-inc" data-date="${date}" data-course-id="${course.id}" aria-label="Add one ${escapeHtml(course.name)} block" ${archived ? "disabled" : ""}>+</button>
+              </div>
+            </div>
+          `;
+        }).join("")}
+    </div>
+
+    <div class="dialog-foot">
+      <button class="button danger" data-action="clear-day" data-date="${date}" ${total === 0 ? "disabled" : ""}>Delete day's blocks</button>
+      <button class="button" data-action="close-day">Done</button>
+    </div>
+  `;
+}
+
+/* Backup */
+
+function exportData() {
+  try {
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `study-tracker-${todayKey()}.json`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    showNotice("Backup downloaded.");
+  } catch (error) {
+    showNotice("Could not create the backup file.");
+  }
+}
+
+async function importDataFile(file) {
+  let parsed;
+  try {
+    parsed = JSON.parse(await file.text());
+  } catch (error) {
+    showNotice("That file is not valid JSON.");
+    return;
+  }
+
+  const looksLikeBackup = parsed
+    && typeof parsed === "object"
+    && Array.isArray(parsed.courses)
+    && parsed.days
+    && typeof parsed.days === "object";
+
+  if (!looksLikeBackup) {
+    showNotice("That file is not a Study Tracker backup.");
+    return;
+  }
+
+  const replace = window.confirm("Replace all current study data with this backup? You can undo this with the Undo button.");
+  if (!replace) return;
+
+  const imported = sanitizeData(parsed);
+  commit("Backup imported", () => {
+    data = imported;
+    return true;
+  });
+}
+
+/* Interaction */
+
+function isTypingTarget(target) {
+  return target instanceof Element
+    && (target.matches("input, textarea, select") || target.isContentEditable);
+}
+
+function closeManageDialog() {
+  if (manageDialog.open) manageDialog.close();
+}
+
+function closeDayDialog() {
+  if (dayDialog.open) dayDialog.close();
+}
+
+function handleClick(event) {
+  if (event.target === manageDialog) {
+    closeManageDialog();
+    return;
+  }
+  if (event.target === dayDialog) {
+    closeDayDialog();
+    return;
+  }
+
+  const actionElement = event.target.closest("[data-action]");
+  if (!actionElement) return;
+  const action = actionElement.dataset.action;
+
+  switch (action) {
+    case "tab":
+      setTab(actionElement.dataset.tab);
+      break;
+    case "log-block": {
+      const course = courseById(actionElement.dataset.courseId);
+      if (!course || course.status !== "active") return;
+      commit("Block logged", () => addBlock(todayKey(), course.id));
+      break;
+    }
+    case "remove-block": {
+      const course = courseById(actionElement.dataset.courseId);
+      if (!course) return;
+      commit("Block removed", () => removeBlock(todayKey(), course.id));
+      break;
+    }
+    case "open-manage":
+      openManageDialog();
+      break;
+    case "close-manage":
+      closeManageDialog();
+      break;
+    case "open-day":
+      openDayDialog(actionElement.dataset.date);
+      break;
+    case "close-day":
+      closeDayDialog();
+      break;
+    case "day-inc": {
+      const course = courseById(actionElement.dataset.courseId);
+      if (!course || course.status !== "active") return;
+      commit("Block added", () => addBlock(actionElement.dataset.date, course.id));
+      break;
+    }
+    case "day-dec": {
+      const course = courseById(actionElement.dataset.courseId);
+      if (!course) return;
+      commit("Block removed", () => removeBlock(actionElement.dataset.date, course.id));
+      break;
+    }
+    case "clear-day": {
+      const date = actionElement.dataset.date;
+      const confirmed = window.confirm(`Delete all blocks for ${formatDateLong(parseDateKey(date))}?`);
+      if (!confirmed) return;
+      commit("Day cleared", () => clearDay(date));
+      break;
+    }
+    case "start-edit": {
+      const course = courseById(actionElement.dataset.courseId);
+      if (!course) return;
+      ui.editingCourseId = course.id;
+      ui.editingName = course.name;
+      ui.editingColor = course.color;
+      ui.manageError = null;
+      renderManageDialog();
+      focusField("edit-course-name");
+      break;
+    }
+    case "cancel-edit":
+      ui.editingCourseId = null;
+      ui.editingName = "";
+      ui.editingColor = null;
+      ui.manageError = null;
+      renderManageDialog();
+      break;
+    case "pick-new-color":
+      ui.newCourseColor = actionElement.dataset.color;
+      renderManageDialog();
+      break;
+    case "pick-edit-color":
+      ui.editingColor = actionElement.dataset.color;
+      renderManageDialog();
+      break;
+    case "archive-course": {
+      const course = courseById(actionElement.dataset.courseId);
+      if (!course) return;
+      commit("Course archived", () => setCourseStatus(course.id, "archived"));
+      break;
+    }
+    case "restore-course": {
+      const course = courseById(actionElement.dataset.courseId);
+      if (!course) return;
+      commit("Course restored", () => setCourseStatus(course.id, "active"));
+      break;
+    }
+    case "delete-course": {
+      const course = courseById(actionElement.dataset.courseId);
+      if (!course) return;
+      if (courseBlocks(course.id) > 0) {
+        showNotice("This course has history. Archive it instead.");
+        return;
+      }
+      const confirmed = window.confirm(`Delete “${course.name}”? It has no recorded blocks.`);
+      if (!confirmed) return;
+      if (ui.editingCourseId === course.id) {
+        ui.editingCourseId = null;
+        ui.editingName = "";
+        ui.editingColor = null;
+      }
+      commit("Course deleted", () => deleteCourse(course.id));
+      break;
+    }
+    case "filter-courses":
+      ui.dashboardFilter = actionElement.dataset.filter;
+      renderApp();
+      break;
+    case "export-data":
+      exportData();
+      break;
+    case "import-data":
+      importInput.click();
+      break;
+    case "undo":
+      undo();
+      break;
+    case "redo":
+      redo();
+      break;
+    case "dismiss-toast":
+      dismissToast();
+      break;
+  }
+}
+
+function handleSubmit(event) {
+  const form = event.target.closest("form[data-form]");
+  if (!form) return;
+  event.preventDefault();
+
+  if (form.dataset.form === "add-course") {
+    submitAddCourse();
+  } else if (form.dataset.form === "edit-course") {
+    submitEditCourse(form.dataset.courseId);
+  }
+}
+
+function handleInput(event) {
+  const field = event.target.dataset.field;
+  if (!field) return;
+
+  if (field === "new-course-name") {
+    ui.newCourseName = event.target.value;
+    if (ui.manageError && ui.manageError.scope === "new") ui.manageError = null;
+  } else if (field === "edit-course-name") {
+    ui.editingName = event.target.value;
+    const form = event.target.closest("form[data-form]");
+    if (ui.manageError && form && ui.manageError.scope === form.dataset.courseId) {
+      ui.manageError = null;
+    }
+  }
+
+  const error = event.target.closest("form")?.querySelector(".form-error");
+  if (error) error.remove();
+}
+
+function handleKeydown(event) {
+  if (isTypingTarget(event.target) || event.isComposing) return;
+
+  if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "z") {
+    event.preventDefault();
+    if (event.shiftKey) redo();
+    else undo();
+  }
+}
+
+/* Startup */
+
+document.addEventListener("click", handleClick);
+document.addEventListener("submit", handleSubmit);
+document.addEventListener("input", handleInput);
+document.addEventListener("keydown", handleKeydown);
+
+manageDialog.addEventListener("close", () => {
+  ui.editingCourseId = null;
+  ui.editingName = "";
+  ui.editingColor = null;
+  ui.newCourseName = "";
+  ui.manageError = null;
+  manageContent.innerHTML = "";
+});
+
+dayDialog.addEventListener("close", () => {
+  ui.dayDate = null;
+  dayContent.innerHTML = "";
+});
+
+importInput.addEventListener("change", () => {
+  const file = importInput.files && importInput.files[0];
+  importInput.value = "";
+  if (file) importDataFile(file);
+});
+
+renderApp();
+
+window.setInterval(() => {
+  const key = todayKey();
+  if (key !== lastDayKey) {
+    lastDayKey = key;
+    renderApp();
+  }
+}, 30000);
+
+

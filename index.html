@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Study Tracker</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="app"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+
+  <dialog id="manage-dialog" class="app-dialog manage-dialog" aria-label="Manage courses">
+    <div id="manage-content"></div>
+  </dialog>
+
+  <dialog id="day-dialog" class="app-dialog day-dialog" aria-label="Edit study day">
+    <div id="day-content"></div>
+  </dialog>
+
+  <input id="import-input" type="file" accept="application/json,.json" hidden>
+  <script src="app.js"></script>
+</body>
+</html>
