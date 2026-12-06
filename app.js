@@ -113,7 +113,7 @@ function isHexColor(value) {
 /* Course and block helpers */
 
 function emptyData() {
-  return { version: 1, courses: [], days: {} };
+  return { version: 2, savedAt: null, courses: [], days: {} };
 }
 
 function sortByCreated(a, b) {
@@ -307,7 +307,12 @@ function sanitizeData(input) {
     if (Object.keys(clean).length > 0) days[key] = clean;
   });
 
-  return { version: 1, courses, days };
+  return {
+    version: 2,
+    savedAt: Number.isFinite(input.savedAt) ? input.savedAt : null,
+    courses,
+    days
+  };
 }
 
 function loadData() {
@@ -750,6 +755,7 @@ function manageErrorFor(scope) {
 function renderManageDialog() {
   const active = activeCourses();
   const archived = archivedCourses();
+  const storageStatus = window.StudyStorage.status();
 
   manageContent.innerHTML = `
     <div class="dialog-head">
@@ -804,10 +810,23 @@ function renderManageDialog() {
       <div class="data-actions">
         <button class="button small" data-action="export-data">Export backup</button>
         <button class="button small" data-action="import-data">Import backup</button>
+        ${renderConnectAction(storageStatus)}
       </div>
-      <span class="muted">${totalBlocks()} blocks saved in this browser</span>
+      <span class="muted">${renderStorageSummary(storageStatus)}</span>
     </div>
   `;
+}
+
+function renderConnectAction(status) {
+  if (!status.supported || status.mode !== "browser-only") return "";
+  return `<button class="button small" data-action="connect-file">Connect data file</button>`;
+}
+
+function renderStorageSummary(status) {
+  if (status.mode === "file-connected" && status.fileName) {
+    return `${totalBlocks()} blocks saved in this browser and in ${escapeHtml(status.fileName)}`;
+  }
+  return `${totalBlocks()} blocks saved in this browser`;
 }
 
 function renderCourseManageRow(course) {
@@ -1004,9 +1023,24 @@ function renderDayDialog() {
 
 /* Backup */
 
+async function connectDataFile() {
+  const result = await window.StudyStorage.connect(data);
+  if (!result.ok) {
+    if (result.reason === "unsupported") {
+      showNotice("This browser cannot choose a data file.");
+    } else if (result.reason !== "cancelled") {
+      showNotice(result.message || "Could not connect that data file.");
+    }
+    return;
+  }
+  renderManageDialog();
+  showNotice(`Saving study data to ${result.fileName}.`);
+}
+
 function exportData() {
   try {
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const savedDocument = window.StudyStorage.exportDocument(data);
+    const blob = new Blob([JSON.stringify(savedDocument, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;
@@ -1185,6 +1219,9 @@ function handleClick(event) {
     case "filter-courses":
       ui.dashboardFilter = actionElement.dataset.filter;
       renderApp();
+      break;
+    case "connect-file":
+      connectDataFile();
       break;
     case "export-data":
       exportData();

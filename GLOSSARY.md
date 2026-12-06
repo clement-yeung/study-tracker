@@ -20,6 +20,10 @@ _Avoid_: Session, rolling day
 A user-defined study category with a name and colour. Every study block belongs to exactly one course.
 _Avoid_: Subject, class, tag
 
+**Data file**:
+A JSON file the user connects from Manage courses so every change is mirrored alongside browser storage.
+_Avoid_: Database, backend, sync server
+
 **Active course**:
 A course available for new study blocks and shown in the daily logging view.
 _Avoid_: Current course, open course

@@ -145,8 +145,36 @@ try {
     dayRows: [...document.querySelectorAll('.day-row')].map((row) => row.textContent.replace(/\\s+/g, ' ').trim()),
     storageWarning: document.querySelector('.storage-warning')?.textContent.trim(),
     dayDialogOpen: document.querySelector('#day-dialog')?.open,
-    manageDialogOpen: document.querySelector('#manage-dialog')?.open
+    manageDialogOpen: document.querySelector('#manage-dialog')?.open,
+    connectAction: Boolean(document.querySelector('[data-action="connect-file"]')),
+    manageFooter: document.querySelector('.dialog-foot .muted')?.textContent.trim()
   }))()`;
+
+  const mirror = `(() => {
+    const fileText = window.__file ? window.__file.content : '';
+    let file = null;
+    try { file = fileText ? JSON.parse(fileText) : null; } catch {}
+    let local = null;
+    try { local = window.StudyStorage.load(); } catch {}
+    return {
+      fileText,
+      file,
+      local,
+      same: Boolean(file && local) && JSON.stringify(file) === JSON.stringify(local)
+    };
+  })()`;
+
+  async function assertMirrored(label) {
+    const state = await evaluate(mirror);
+    assert(state.local, `${label}: browser storage has no study document`);
+    assert(state.file, `${label}: data file has no study document`);
+    assert(state.local.version === 2, `${label}: browser storage document version is ${state.local.version}`);
+    assert(typeof state.local.savedAt === "number", `${label}: browser storage document has no savedAt`);
+    assert(state.file.version === 2, `${label}: data file document version is ${state.file.version}`);
+    assert(typeof state.file.savedAt === "number", `${label}: data file document has no savedAt`);
+    assert(state.same, `${label}: browser storage and data file diverged`);
+    return state;
+  }
 
   const results = {};
   results.initial = await evaluate(snapshot);
@@ -189,6 +217,7 @@ try {
   })()`);
   await sleep(80);
   await evaluate(`(() => {
+    document.querySelector('[data-action="pick-edit-color"][data-color="#f59e0b"]').click();
     const input = document.querySelector('[data-field="edit-course-name"]');
     input.value = 'Bio';
     input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -197,6 +226,73 @@ try {
   await sleep(100);
   results.renamed = await evaluate(snapshot);
   assert(results.renamed.manageRows.some((row) => row.includes("Bio")), "Course rename did not stick");
+
+  // Without a file picker the connect action stays hidden and the footer reads as before.
+  await evaluate("window.StudyStorage.pickFile = null");
+  await evaluate("document.querySelector('[data-action=\"close-manage\"]').click()");
+  await sleep(80);
+  await evaluate("document.querySelector('[data-action=\"open-manage\"]').click()");
+  await sleep(100);
+  results.unsupportedBrowser = await evaluate(snapshot);
+  assert(!results.unsupportedBrowser.connectAction, "Connect action appeared without a file picker");
+  assert(results.unsupportedBrowser.manageFooter?.endsWith("blocks saved in this browser"), "Browser-only footer changed");
+
+  // Supply a fake file handle through the storage boundary's picker seam.
+  await evaluate(`(() => {
+    window.__file = { name: 'study-data.json', content: '' };
+    window.__fileHandle = {
+      name: 'study-data.json',
+      async createWritable() {
+        return {
+          async write(text) { window.__file.content = text; },
+          async close() {}
+        };
+      }
+    };
+    window.StudyStorage.pickFile = () => Promise.resolve(window.__fileHandle);
+  })()`);
+  await evaluate("document.querySelector('[data-action=\"close-manage\"]').click()");
+  await sleep(80);
+  await evaluate("document.querySelector('[data-action=\"open-manage\"]').click()");
+  await sleep(100);
+  results.supportedBrowser = await evaluate(snapshot);
+  assert(results.supportedBrowser.connectAction, "Connect action did not appear with a file picker");
+
+  // Cancelling the picker changes nothing.
+  const beforeCancel = await evaluate(`({
+    stored: localStorage.getItem('study-tracker:v1'),
+    file: window.__file.content,
+    footer: document.querySelector('.dialog-foot .muted')?.textContent.trim()
+  })`);
+  await evaluate(`window.StudyStorage.pickFile = async () => {
+    const error = new Error('cancelled');
+    error.name = 'AbortError';
+    throw error;
+  }`);
+  await evaluate("document.querySelector('[data-action=\"connect-file\"]').click()");
+  await sleep(150);
+  const afterCancel = await evaluate(`({
+    stored: localStorage.getItem('study-tracker:v1'),
+    file: window.__file.content,
+    footer: document.querySelector('.dialog-foot .muted')?.textContent.trim()
+  })`);
+  assert(afterCancel.stored === beforeCancel.stored, "Cancelling the picker changed browser storage");
+  assert(afterCancel.file === beforeCancel.file, "Cancelling the picker wrote the file");
+  assert(afterCancel.footer === beforeCancel.footer, "Cancelling the picker changed the footer");
+
+  // Connecting writes the current data immediately and names the file in the footer.
+  await evaluate("window.StudyStorage.pickFile = () => Promise.resolve(window.__fileHandle)");
+  await evaluate("document.querySelector('[data-action=\"connect-file\"]').click()");
+  await sleep(200);
+  results.connected = await evaluate(snapshot);
+  assert(!results.connected.connectAction, "Connect action still appeared after connecting");
+  assert(results.connected.manageFooter?.includes("study-data.json"), `Footer did not name the connected file: ${results.connected.manageFooter}`);
+  const connectedState = await evaluate(mirror);
+  assert(connectedState.fileText.startsWith("{\n  "), "Connected file is not pretty-printed JSON");
+  assert(connectedState.fileText === JSON.stringify(connectedState.file, null, 2), "Connected file is not the exported-backup shape");
+  assert(connectedState.same, "Connecting did not write the current data to both stores");
+  assert(connectedState.local.courses.find((course) => course.name === "Bio")?.color === "#f59e0b", "Course recolour did not persist");
+  await assertMirrored("after connect");
 
   // Log blocks, archive a course, and delete an empty course with undo/redo.
   await evaluate("document.querySelector('[data-action=\"close-manage\"]').click()");
@@ -211,6 +307,27 @@ try {
   await sleep(80);
   results.logged = await evaluate(snapshot);
   assert(results.logged.total === "1h", `Expected 1h after two blocks, got ${results.logged.total}`);
+  await assertMirrored("after logging blocks");
+
+  await evaluate(`(() => {
+    [...document.querySelectorAll('[data-action="remove-block"]')]
+      .find((button) => button.getAttribute('aria-label').includes('Mathematics'))
+      .click();
+  })()`);
+  await sleep(80);
+  results.removedBlock = await evaluate(snapshot);
+  assert(results.removedBlock.total === "30m", `Expected 30m after removing a block, got ${results.removedBlock.total}`);
+  await assertMirrored("after removing a block");
+
+  await evaluate(`(() => {
+    [...document.querySelectorAll('[data-action="log-block"]')]
+      .find((button) => button.getAttribute('aria-label').includes('Mathematics'))
+      .click();
+  })()`);
+  await sleep(80);
+  results.reloggedBlock = await evaluate(snapshot);
+  assert(results.reloggedBlock.total === "1h", `Expected 1h after re-adding the block, got ${results.reloggedBlock.total}`);
+  await assertMirrored("after re-adding a block");
 
   await evaluate("document.querySelector('[data-action=\"open-manage\"]').click()");
   await sleep(60);
@@ -222,6 +339,17 @@ try {
   await sleep(100);
   results.archived = await evaluate(snapshot);
   assert(results.archived.manageRows.some((row) => row.includes("Bio") && row.includes("Archived")), "Course was not archived");
+  await assertMirrored("after archiving a course");
+
+  await evaluate(`(() => {
+    [...document.querySelectorAll('.course-manage-row')]
+      .find((row) => row.textContent.includes('Bio'))
+      .querySelector('[data-action="restore-course"]').click();
+  })()`);
+  await sleep(100);
+  results.restoredCourse = await evaluate(snapshot);
+  assert(!results.restoredCourse.manageRows.some((row) => row.includes("Bio") && row.includes("Archived")), "Course was not restored");
+  await assertMirrored("after restoring a course");
 
   await evaluate(`(() => {
     const input = document.querySelector('[data-field="new-course-name"]');
@@ -249,6 +377,7 @@ try {
   await sleep(100);
   results.redoDelete = await evaluate(snapshot);
   assert(!results.redoDelete.manageRows.some((row) => row.includes("History")), "Redo did not delete the course again");
+  await assertMirrored("after delete, undo, and redo");
 
   // Edit a day and clear it.
   await evaluate("document.querySelector('[data-action=\"close-manage\"]').click()");
@@ -263,12 +392,14 @@ try {
   await sleep(80);
   results.dayIncremented = await evaluate(snapshot);
   assert(results.dayIncremented.dayTotal.includes("3 blocks"), `Expected 3 blocks in day editor, got ${results.dayIncremented.dayTotal}`);
+  await assertMirrored("after editing a day");
 
   await evaluate("window.confirm = () => true");
   await evaluate("document.querySelector('[data-action=\"clear-day\"]').click()");
   await sleep(100);
   results.dayCleared = await evaluate(snapshot);
   assert(results.dayCleared.dayTotal.includes("0 blocks"), `Expected cleared day, got ${results.dayCleared.dayTotal}`);
+  await assertMirrored("after clearing a day");
 
   // Log yesterday, then today, and check the dashboard.
   await evaluate("document.querySelector('[data-action=\"close-day\"]').click()");
@@ -285,6 +416,7 @@ try {
   await sleep(60);
   await evaluate("document.querySelector('[data-action=\"log-block\"]').click()");
   await sleep(80);
+  await assertMirrored("after logging yesterday and today");
   await evaluate("document.querySelector('[data-action=\"tab\"][data-tab=\"dashboard\"]').click()");
   await sleep(100);
   results.dashboard = await evaluate(`(() => ({
@@ -329,6 +461,22 @@ try {
   await sleep(300);
   results.imported = await evaluate(snapshot);
   assert(results.imported.total === "1h 30m", `Expected imported total 1h 30m, got ${results.imported.total}`);
+  await assertMirrored("after importing a timestamp-less backup");
+
+  // The connected data file is itself a valid backup.
+  await evaluate(`(() => {
+    const file = new File([window.__file.content], 'study-data.json', { type: 'application/json' });
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    const input = document.querySelector('#import-input');
+    input.files = transfer.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await sleep(300);
+  results.reimportedFile = await evaluate(snapshot);
+  assert(results.reimportedFile.total === "1h 30m", `Expected data-file import total 1h 30m, got ${results.reimportedFile.total}`);
+  assert(results.reimportedFile.toast?.includes("Backup imported"), "Data file was not accepted by the import action");
+  await assertMirrored("after importing the data file");
 
   // Reload and confirm the imported document persists.
   await evaluate("document.querySelector('[data-action=\"close-manage\"]').click()");
@@ -340,6 +488,8 @@ try {
   assert(results.afterReload.total === "1h 30m", `Expected reloaded total 1h 30m, got ${results.afterReload.total}`);
   assert(results.afterReload.activeRows.some((row) => row.includes("Chemistry")), "Reloaded data did not render Chemistry");
   assert(results.afterReload.activeRows.some((row) => row.includes("Physics") && row.includes("Archived")), "Reloaded data did not render archived Physics");
+  results.afterReloadStorage = await evaluate("StudyStorage.status()");
+  assert(results.afterReloadStorage.mode === "browser-only", `Reload left a broken file connection state: ${results.afterReloadStorage.mode}`);
 
   results.errors = errors;
   results.consoleErrors = consoleErrors;
