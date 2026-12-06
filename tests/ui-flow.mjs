@@ -341,6 +341,199 @@ try {
   results.renamed = await evaluate(snapshot);
   assert(results.renamed.manageRows.some((row) => row.includes("Bio")), "Course rename did not stick");
 
+  // Add a third course, then verify manual/A–Z order, keyboard reorder, undo/redo, and reload persistence.
+  await evaluate(`(() => {
+    const input = document.querySelector('[data-field="new-course-name"]');
+    input.value = 'Chemistry';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.closest('form').querySelector('button[type="submit"]').click();
+  })()`);
+  await sleep(100);
+
+  const manageActiveNames = `(() => [...document.querySelectorAll('.course-manage-row')]
+    .filter((row) => row.dataset.courseStatus === 'active')
+    .map((row) => row.querySelector('.course-manage-name > span:nth-child(2)')?.textContent.trim()))()`;
+  const sidebarNames = `(() => [...document.querySelectorAll('.sidebar .course-name span:last-child')]
+    .map((span) => span.textContent.trim()))()`;
+  const assertOrder = (actual, expected, message) => {
+    assert(JSON.stringify(actual) === JSON.stringify(expected), `${message}: ${actual}`);
+  };
+
+  results.addedChemistry = await evaluate(manageActiveNames);
+  assertOrder(results.addedChemistry, ["Mathematics", "Bio", "Chemistry"], "New course did not land at the end");
+
+  await evaluate("document.querySelector('[data-action=\"manage-sort\"][data-sort=\"az\"]').click()");
+  await sleep(80);
+  results.manageAz = await evaluate(manageActiveNames);
+  assertOrder(results.manageAz, ["Bio", "Chemistry", "Mathematics"], "A–Z order was wrong");
+
+  await evaluate("document.querySelector('[data-action=\"manage-sort\"][data-sort=\"manual\"]').click()");
+  await sleep(80);
+  results.manageManual = await evaluate(manageActiveNames);
+  assertOrder(results.manageManual, ["Mathematics", "Bio", "Chemistry"], "Manual order did not survive A–Z");
+
+  await evaluate(`(() => {
+    const rows = [...document.querySelectorAll('.course-manage-row')];
+    const handle = rows.find((row) => row.textContent.includes('Chemistry')).querySelector('[data-reorder-handle]');
+    const target = rows.find((row) => row.textContent.includes('Mathematics'));
+    const data = new DataTransfer();
+    handle.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: data }));
+    const rect = target.getBoundingClientRect();
+    const clientY = rect.top + rect.height * 0.25;
+    target.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: data, clientY }));
+    target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: data, clientY }));
+  })()`);
+  await sleep(100);
+  results.dragged = await evaluate(manageActiveNames);
+  assertOrder(results.dragged, ["Chemistry", "Mathematics", "Bio"], "Drag reorder failed");
+
+  await evaluate("document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', metaKey: true, bubbles: true }))");
+  await sleep(100);
+  results.dragUndone = await evaluate(manageActiveNames);
+  assertOrder(results.dragUndone, ["Mathematics", "Bio", "Chemistry"], "Drag undo did not restore the order");
+
+  // Regression: a keyboard lift must not survive undo or data replacement.
+  await evaluate(`(() => {
+    const input = document.querySelector('[data-field="new-course-name"]');
+    input.value = 'Temp';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.closest('form').querySelector('button[type="submit"]').click();
+  })()`);
+  await sleep(100);
+  await evaluate(`(() => {
+    const key = (element, value) => element.dispatchEvent(new KeyboardEvent('keydown', { key: value, bubbles: true, cancelable: true }));
+    let handle = [...document.querySelectorAll('.course-manage-row')]
+      .find((row) => row.textContent.includes('Temp'))
+      .querySelector('[data-reorder-handle]');
+    handle.focus();
+    key(handle, ' ');
+    handle = [...document.querySelectorAll('.course-manage-row')]
+      .find((row) => row.textContent.includes('Temp'))
+      .querySelector('[data-reorder-handle]');
+    key(handle, 'ArrowUp');
+    handle = [...document.querySelectorAll('.course-manage-row')]
+      .find((row) => row.textContent.includes('Temp'))
+      .querySelector('[data-reorder-handle]');
+    key(handle, 'ArrowUp');
+    handle = [...document.querySelectorAll('.course-manage-row')]
+      .find((row) => row.textContent.includes('Temp'))
+      .querySelector('[data-reorder-handle]');
+    key(handle, 'Enter');
+  })()`);
+  await sleep(100);
+  results.tempReordered = await evaluate(manageActiveNames);
+  assertOrder(results.tempReordered, ["Mathematics", "Temp", "Bio", "Chemistry"], "Temp was not moved to the middle");
+
+  await evaluate("window.confirm = () => true");
+  await evaluate(`(() => {
+    [...document.querySelectorAll('.course-manage-row')]
+      .find((row) => row.textContent.includes('Temp'))
+      .querySelector('[data-action="delete-course"]').click();
+  })()`);
+  await sleep(100);
+  results.tempDeleted = await evaluate(manageActiveNames);
+  assertOrder(results.tempDeleted, ["Mathematics", "Bio", "Chemistry"], "Temp was not deleted");
+
+  await evaluate(`(() => {
+    const handle = [...document.querySelectorAll('.course-manage-row')]
+      .find((row) => row.textContent.includes('Mathematics'))
+      .querySelector('[data-reorder-handle]');
+    handle.focus();
+    handle.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+  })()`);
+  await sleep(50);
+  await evaluate("document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', metaKey: true, bubbles: true }))");
+  await sleep(100);
+  results.staleLiftUndone = await evaluate(manageActiveNames);
+  assertOrder(results.staleLiftUndone, ["Mathematics", "Temp", "Bio", "Chemistry"], "Undo did not restore Temp to its middle slot");
+
+  await evaluate(`(() => {
+    const handle = [...document.querySelectorAll('.course-manage-row')]
+      .find((row) => row.textContent.includes('Mathematics'))
+      .querySelector('[data-reorder-handle]');
+    handle.focus();
+    handle.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  })()`);
+  await sleep(100);
+  results.staleLiftAfterEnter = await evaluate(manageActiveNames);
+  assertOrder(results.staleLiftAfterEnter, ["Mathematics", "Temp", "Bio", "Chemistry"], "A stale lift corrupted the order");
+
+  await evaluate(`(() => {
+    const handle = [...document.querySelectorAll('.course-manage-row')]
+      .find((row) => row.textContent.includes('Mathematics'))
+      .querySelector('[data-reorder-handle]');
+    handle.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  })()`);
+  await sleep(50);
+  await evaluate(`(() => {
+    [...document.querySelectorAll('.course-manage-row')]
+      .find((row) => row.textContent.includes('Temp'))
+      .querySelector('[data-action="delete-course"]').click();
+  })()`);
+  await sleep(100);
+  results.tempCleaned = await evaluate(manageActiveNames);
+  assertOrder(results.tempCleaned, ["Mathematics", "Bio", "Chemistry"], "Temp cleanup failed");
+
+  await evaluate(`(() => {
+    const key = (element, value) => element.dispatchEvent(new KeyboardEvent('keydown', { key: value, bubbles: true, cancelable: true }));
+    let handle = [...document.querySelectorAll('.course-manage-row')]
+      .find((row) => row.textContent.includes('Chemistry'))
+      .querySelector('[data-reorder-handle]');
+    handle.focus();
+    key(handle, ' ');
+    handle = [...document.querySelectorAll('.course-manage-row')]
+      .find((row) => row.textContent.includes('Chemistry'))
+      .querySelector('[data-reorder-handle]');
+    key(handle, 'ArrowUp');
+    handle = [...document.querySelectorAll('.course-manage-row')]
+      .find((row) => row.textContent.includes('Chemistry'))
+      .querySelector('[data-reorder-handle]');
+    key(handle, 'Enter');
+  })()`);
+  await sleep(100);
+  results.reordered = await evaluate(manageActiveNames);
+  assertOrder(results.reordered, ["Mathematics", "Chemistry", "Bio"], "Keyboard reorder failed");
+  results.reorderedSidebar = await evaluate(sidebarNames);
+  assertOrder(results.reorderedSidebar, ["Mathematics", "Chemistry", "Bio"], "Sidebar did not follow reorder");
+  results.reorderToast = await evaluate("document.querySelector('.toast')?.textContent.replace(/\\s+/g, ' ').trim()");
+  assert(results.reorderToast?.includes("Course order updated"), "Reorder did not report success");
+
+  await evaluate("document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', metaKey: true, bubbles: true }))");
+  await sleep(100);
+  results.reorderUndone = await evaluate(manageActiveNames);
+  assertOrder(results.reorderUndone, ["Mathematics", "Bio", "Chemistry"], "Undo did not restore the order");
+
+  await evaluate("document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', metaKey: true, shiftKey: true, bubbles: true }))");
+  await sleep(100);
+  results.reorderRedone = await evaluate(manageActiveNames);
+  assertOrder(results.reorderRedone, ["Mathematics", "Chemistry", "Bio"], "Redo did not restore the order");
+
+  await reloadPage();
+  await evaluate("document.querySelector('[data-action=\"open-manage\"]').click()");
+  await sleep(100);
+  results.reorderReloaded = await evaluate(manageActiveNames);
+  assertOrder(results.reorderReloaded, ["Mathematics", "Chemistry", "Bio"], "Reload lost the order");
+
+  await send("Emulation.setDeviceMetricsOverride", { width: 480, height: 900, deviceScaleFactor: 1, mobile: true });
+  await sleep(100);
+  results.mobileHandleDisplay = await evaluate("getComputedStyle(document.querySelector('[data-reorder-handle]')).display");
+  assert(results.mobileHandleDisplay === "none", `Reorder handle was visible on mobile: ${results.mobileHandleDisplay}`);
+  await send("Emulation.clearDeviceMetricsOverride");
+  await sleep(100);
+
+  results.mixedSeed = await evaluate(`(() => {
+    const doc = sanitizeData({
+      courses: [
+        { id: 'alpha', name: 'Alpha', color: '#6366f1', status: 'active', createdAt: 300, sortOrder: 0 },
+        { id: 'beta', name: 'Beta', color: '#14b8a6', status: 'active', createdAt: 100 },
+        { id: 'gamma', name: 'Gamma', color: '#f59e0b', status: 'active', createdAt: 200, sortOrder: 1 }
+      ],
+      days: {}
+    });
+    return doc.courses.slice().sort((a, b) => a.sortOrder - b.sortOrder).map((course) => course.name);
+  })()`);
+  assertOrder(results.mixedSeed, ["Beta", "Alpha", "Gamma"], "Mixed order seeding did not place the missing course by createdAt");
+
   // Without a file picker the connect action stays hidden and the footer reads as before.
   await evaluate("window.StudyStorage.pickFile = null");
   await evaluate("document.querySelector('[data-action=\"close-manage\"]').click()");
@@ -437,6 +630,7 @@ try {
 
   await evaluate("document.querySelector('[data-action=\"open-manage\"]').click()");
   await sleep(60);
+  results.beforeArchiveOrder = await evaluate(manageActiveNames);
   await evaluate(`(() => {
     [...document.querySelectorAll('.course-manage-row')]
       .find((row) => row.textContent.includes('Bio'))
@@ -445,7 +639,13 @@ try {
   await sleep(100);
   results.archived = await evaluate(snapshot);
   assert(results.archived.manageRows.some((row) => row.includes("Bio") && row.includes("Archived")), "Course was not archived");
+  results.archivedOrder = await evaluate(manageActiveNames);
+  assertOrder(results.archivedOrder, ["Mathematics", "Chemistry"], "Archiving left a gap");
   await assertMirrored("after archiving a course");
+
+  await reloadPage();
+  await evaluate("document.querySelector('[data-action=\"open-manage\"]').click()");
+  await sleep(100);
 
   await evaluate(`(() => {
     [...document.querySelectorAll('.course-manage-row')]
@@ -455,7 +655,59 @@ try {
   await sleep(100);
   results.restoredCourse = await evaluate(snapshot);
   assert(!results.restoredCourse.manageRows.some((row) => row.includes("Bio") && row.includes("Archived")), "Course was not restored");
+  results.restoredOrder = await evaluate(manageActiveNames);
+  assertOrder(results.restoredOrder, results.beforeArchiveOrder, "Restore did not return Bio to its previous slot");
   await assertMirrored("after restoring a course");
+
+  await evaluate(`(() => {
+    [...document.querySelectorAll('.course-manage-row')]
+      .find((row) => row.textContent.includes('Chemistry'))
+      .querySelector('[data-action="archive-course"]').click();
+  })()`);
+  await sleep(100);
+  results.middleArchivedOrder = await evaluate(manageActiveNames);
+  assertOrder(results.middleArchivedOrder, ["Mathematics", "Bio"], "Archiving a middle course left a gap");
+
+  await evaluate(`(() => {
+    [...document.querySelectorAll('.course-manage-row')]
+      .find((row) => row.textContent.includes('Chemistry'))
+      .querySelector('[data-action="restore-course"]').click();
+  })()`);
+  await sleep(100);
+  results.middleRestoredOrder = await evaluate(manageActiveNames);
+  assertOrder(results.middleRestoredOrder, ["Mathematics", "Chemistry", "Bio"], "Restore did not return a middle course to its previous slot");
+  await assertMirrored("after restoring a middle course");
+
+  await evaluate(`(() => {
+    [...document.querySelectorAll('.course-manage-row')]
+      .find((row) => row.textContent.includes('Chemistry'))
+      .querySelector('[data-action="archive-course"]').click();
+  })()`);
+  await sleep(100);
+  await evaluate(`(() => {
+    [...document.querySelectorAll('.course-manage-row')]
+      .find((row) => row.textContent.includes('Bio'))
+      .querySelector('[data-action="archive-course"]').click();
+  })()`);
+  await sleep(100);
+  results.twoArchivedOrder = await evaluate(manageActiveNames);
+  assertOrder(results.twoArchivedOrder, ["Mathematics"], "Archiving two courses left active rows behind");
+
+  await evaluate(`(() => {
+    [...document.querySelectorAll('.course-manage-row')]
+      .find((row) => row.textContent.includes('Chemistry'))
+      .querySelector('[data-action="restore-course"]').click();
+  })()`);
+  await sleep(100);
+  await evaluate(`(() => {
+    [...document.querySelectorAll('.course-manage-row')]
+      .find((row) => row.textContent.includes('Bio'))
+      .querySelector('[data-action="restore-course"]').click();
+  })()`);
+  await sleep(100);
+  results.twoRestoredOrder = await evaluate(manageActiveNames);
+  assertOrder(results.twoRestoredOrder, ["Mathematics", "Chemistry", "Bio"], "Restoring two archived courses did not preserve their relative slots");
+  await assertMirrored("after restoring two archived courses");
 
   await evaluate(`(() => {
     const input = document.querySelector('[data-field="new-course-name"]');

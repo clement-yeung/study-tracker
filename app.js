@@ -23,6 +23,9 @@ const ui = {
   newCourseName: "",
   newCourseColor: PALETTE[0],
   manageError: null,
+  manageSort: "manual",
+  manageKeyboard: null,
+  manageDrag: null,
   dayDate: null
 };
 
@@ -122,12 +125,86 @@ function sortByCreated(a, b) {
   return (a.createdAt || 0) - (b.createdAt || 0) || a.name.localeCompare(b.name);
 }
 
+function sortByOrder(a, b) {
+  const aOrder = Number.isFinite(a.sortOrder) ? a.sortOrder : Number.POSITIVE_INFINITY;
+  const bOrder = Number.isFinite(b.sortOrder) ? b.sortOrder : Number.POSITIVE_INFINITY;
+  return aOrder - bOrder || a.name.localeCompare(b.name);
+}
+
+function sortByName(a, b) {
+  return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
+}
+
+function sortActiveThenArchived(a, b) {
+  if (a.status !== b.status) return a.status === "active" ? -1 : 1;
+  return sortByOrder(a, b);
+}
+
 function activeCourses() {
-  return data.courses.filter((course) => course.status === "active").sort(sortByCreated);
+  return data.courses.filter((course) => course.status === "active").sort(sortByOrder);
 }
 
 function archivedCourses() {
-  return data.courses.filter((course) => course.status === "archived").sort(sortByCreated);
+  return data.courses.filter((course) => course.status === "archived").sort(sortByOrder);
+}
+
+function nextCourseSortOrder() {
+  const max = data.courses.reduce((value, course) =>
+    Number.isFinite(course.sortOrder) ? Math.max(value, course.sortOrder) : value, -1);
+  return max + 1;
+}
+
+function applyActiveOrder(order) {
+  const all = [...data.courses].sort(sortByOrder);
+  const activeById = new Map(
+    all.filter((course) => course.status === "active").map((course) => [course.id, course])
+  );
+  const ordered = [];
+
+  order.forEach((courseId) => {
+    const course = activeById.get(courseId);
+    if (!course) return;
+    ordered.push(course);
+    activeById.delete(courseId);
+  });
+  activeById.forEach((course) => ordered.push(course));
+
+  let next = 0;
+  const result = all.map((course) => {
+    if (course.status !== "active") return course;
+    return ordered[next++];
+  });
+  result.forEach((course, index) => { course.sortOrder = index; });
+  return true;
+}
+
+function manageCoursesForView(courses) {
+  return ui.manageSort === "az" ? [...courses].sort(sortByName) : courses;
+}
+
+function manageActiveCourses() {
+  const active = activeCourses();
+  if (!ui.manageKeyboard) return manageCoursesForView(active);
+
+  const rank = new Map(ui.manageKeyboard.order.map((courseId, index) => [courseId, index]));
+  return [...active].sort((a, b) => {
+    const aRank = rank.has(a.id) ? rank.get(a.id) : Number.POSITIVE_INFINITY;
+    const bRank = rank.has(b.id) ? rank.get(b.id) : Number.POSITIVE_INFINITY;
+    return aRank - bRank || a.name.localeCompare(b.name);
+  });
+}
+
+function manageArchivedCourses() {
+  return manageCoursesForView(archivedCourses());
+}
+
+function canReorderActive() {
+  return ui.manageSort === "manual" && !ui.editingCourseId && activeCourses().length > 1;
+}
+
+function resetManageInteraction() {
+  ui.manageKeyboard = null;
+  ui.manageDrag = null;
 }
 
 function courseById(courseId) {
@@ -184,7 +261,8 @@ function addCourse(name, color) {
     name,
     color,
     status: "active",
-    createdAt: Date.now()
+    createdAt: Date.now(),
+    sortOrder: nextCourseSortOrder()
   });
   return true;
 }
@@ -266,6 +344,23 @@ function totalBlocks() {
 
 /* Persistence */
 
+function seedCourseOrder(courses) {
+  const ordered = courses
+    .filter((course) => Number.isFinite(course.sortOrder))
+    .sort(sortByOrder);
+
+  courses
+    .filter((course) => !Number.isFinite(course.sortOrder))
+    .sort(sortByCreated)
+    .forEach((course) => {
+      const index = ordered.findIndex((existing) => (existing.createdAt || 0) > (course.createdAt || 0));
+      if (index === -1) ordered.push(course);
+      else ordered.splice(index, 0, course);
+    });
+
+  ordered.forEach((course, index) => { course.sortOrder = index; });
+}
+
 function sanitizeData(input) {
   if (!input || typeof input !== "object") return emptyData();
 
@@ -290,9 +385,12 @@ function sanitizeData(input) {
       name,
       color: isHexColor(rawCourse.color) ? rawCourse.color : PALETTE[index % PALETTE.length],
       status: rawCourse.status === "archived" ? "archived" : "active",
-      createdAt: Number.isFinite(rawCourse.createdAt) ? rawCourse.createdAt : Date.now() + index
+      createdAt: Number.isFinite(rawCourse.createdAt) ? rawCourse.createdAt : Date.now() + index,
+      sortOrder: Number.isFinite(rawCourse.sortOrder) ? rawCourse.sortOrder : null
     });
   });
+
+  seedCourseOrder(courses);
 
   const courseIds = new Set(courses.map((course) => course.id));
   const days = {};
@@ -337,6 +435,7 @@ function commit(label, mutate) {
   const changed = mutate();
   if (!changed) return false;
 
+  resetManageInteraction();
   undoStack.push({ data: before, label });
   if (undoStack.length > MAX_UNDO) undoStack.shift();
   redoStack = [];
@@ -351,6 +450,7 @@ function undo() {
   if (!entry) return;
   redoStack.push({ data: cloneData(), label: entry.label });
   data = entry.data;
+  resetManageInteraction();
   persist();
   renderAll();
   showToast(`Undid: ${entry.label.toLowerCase()}`);
@@ -361,6 +461,7 @@ function redo() {
   if (!entry) return;
   undoStack.push({ data: cloneData(), label: entry.label });
   data = entry.data;
+  resetManageInteraction();
   persist();
   renderAll();
   showToast(`Redid: ${entry.label.toLowerCase()}`);
@@ -661,7 +762,7 @@ function renderCourseBreakdown() {
 
   if (ui.dashboardFilter === "active") courses = courses.filter((course) => course.status === "active");
   if (ui.dashboardFilter === "archived") courses = courses.filter((course) => course.status === "archived");
-  courses.sort((a, b) => b.blocks - a.blocks || a.name.localeCompare(b.name));
+  courses.sort(sortActiveThenArchived);
 
   const total = courses.reduce((sum, course) => sum + course.blocks, 0);
   const filterButton = (value, label) => `
@@ -695,7 +796,9 @@ function renderHistory() {
       ${historyKeys().map((key) => {
         const total = dayBlocks(key);
         const counts = countsFor(key);
-        const studied = data.courses.filter((course) => (counts[course.id] || 0) > 0);
+        const studied = data.courses
+          .filter((course) => (counts[course.id] || 0) > 0)
+          .sort(sortActiveThenArchived);
         return `
           <button class="history-row" data-action="open-day" data-date="${key}">
             <span class="history-date">${formatDateShort(key)}${key === todayKey() ? " · Today" : ""}</span>
@@ -771,8 +874,9 @@ function manageErrorFor(scope) {
 }
 
 function renderManageDialog() {
-  const active = activeCourses();
-  const archived = archivedCourses();
+  const active = manageActiveCourses();
+  const archived = manageArchivedCourses();
+  const canReorder = canReorderActive();
   const storageStatus = window.StudyStorage.status();
 
   manageContent.innerHTML = `
@@ -781,8 +885,15 @@ function renderManageDialog() {
         <div class="eyebrow">Courses</div>
         <h2>Manage courses</h2>
       </div>
-      <button class="icon-button" data-action="close-manage" aria-label="Close">×</button>
+      <div class="manage-head-actions">
+        <div class="segmented" aria-label="Course order">
+          <button type="button" class="${ui.manageSort === "manual" ? "is-active" : ""}" data-action="manage-sort" data-sort="manual">Manual</button>
+          <button type="button" class="${ui.manageSort === "az" ? "is-active" : ""}" data-action="manage-sort" data-sort="az">A–Z</button>
+        </div>
+        <button class="icon-button" data-action="close-manage" aria-label="Close">×</button>
+      </div>
     </div>
+    ${ui.manageSort === "az" ? `<p class="manage-sort-note">A–Z view. Manual order is preserved.</p>` : ""}
 
     <form class="add-course-form" data-form="add-course">
       <label class="field-label" for="new-course-name">Add a course</label>
@@ -809,7 +920,8 @@ function renderManageDialog() {
       </div>
       ${active.length === 0
         ? `<p class="empty-inline">No active courses. Add one above or restore an archived course.</p>`
-        : `<div class="course-manage-list">${active.map(renderCourseManageRow).join("")}</div>`}
+        : `<div class="course-manage-list">${active.map((course, index) => renderCourseManageRow(course, index, active.length, canReorder)).join("")}</div>`}
+      ${canReorder ? `<p class="hint manage-reorder-hint">Drag the grip to reorder. Keyboard: Space to lift, arrows to move, Enter to drop, Escape to cancel.</p>` : ""}
     </section>
 
     <section class="dialog-section">
@@ -819,7 +931,7 @@ function renderManageDialog() {
       </div>
       ${archived.length === 0
         ? `<p class="empty-inline">No archived courses. Archiving hides a course from new logging but keeps its history.</p>`
-        : `<div class="course-manage-list">${archived.map(renderCourseManageRow).join("")}</div>`}
+        : `<div class="course-manage-list">${archived.map((course, index) => renderCourseManageRow(course, index, archived.length, false)).join("")}</div>`}
     </section>
 
     <p class="hint">Courses with recorded blocks can be archived but not deleted. Archive keeps their history in the dashboard.</p>
@@ -857,7 +969,11 @@ function renderStorageSummary(status) {
   return `${totalBlocks()} blocks saved in this browser`;
 }
 
-function renderCourseManageRow(course) {
+function gripSvg() {
+  return `<svg width="12" height="16" viewBox="0 0 12 16" aria-hidden="true" fill="currentColor"><circle cx="3" cy="3" r="1.5"/><circle cx="9" cy="3" r="1.5"/><circle cx="3" cy="8" r="1.5"/><circle cx="9" cy="8" r="1.5"/><circle cx="3" cy="13" r="1.5"/><circle cx="9" cy="13" r="1.5"/></svg>`;
+}
+
+function renderCourseManageRow(course, index, total, allowReorder) {
   const blocks = courseBlocks(course.id);
   const archived = course.status === "archived";
 
@@ -882,8 +998,17 @@ function renderCourseManageRow(course) {
     `;
   }
 
+  const lifted = Boolean(ui.manageKeyboard && ui.manageKeyboard.courseId === course.id);
+  const hasHandle = Boolean(allowReorder) && !archived;
+  const classes = ["course-manage-row", hasHandle ? "has-handle" : "", lifted ? "is-lifted" : ""]
+    .filter(Boolean)
+    .join(" ");
+
   return `
-    <div class="course-manage-row">
+    <div class="${classes}" data-course-id="${course.id}" data-course-status="${course.status}">
+      ${hasHandle
+        ? `<button class="drag-handle" type="button" draggable="true" data-reorder-handle data-course-id="${course.id}" aria-label="Reorder ${escapeHtml(course.name)}, position ${index + 1} of ${total}" aria-pressed="${lifted}" title="Drag to reorder">${gripSvg()}</button>`
+        : ""}
       <div class="course-manage-main">
         <div class="course-manage-name">
           <span class="dot" style="background:${course.color}"></span>
@@ -910,6 +1035,8 @@ function openManageDialog() {
   ui.editingName = "";
   ui.editingColor = null;
   ui.manageError = null;
+  ui.manageSort = "manual";
+  resetManageInteraction();
   ui.newCourseColor = nextColor();
   renderManageDialog();
   if (!manageDialog.open) manageDialog.showModal();
@@ -1110,6 +1237,7 @@ function chooseFileAdoption({ fileName }) {
 }
 
 async function reconnectDataFile() {
+  resetManageInteraction();
   const result = await window.StudyStorage.reconnect(data);
   if (!result.ok) {
     if (result.reason !== "cancelled") {
@@ -1251,6 +1379,7 @@ function handleClick(event) {
     case "start-edit": {
       const course = courseById(actionElement.dataset.courseId);
       if (!course) return;
+      resetManageInteraction();
       ui.editingCourseId = course.id;
       ui.editingName = course.name;
       ui.editingColor = course.color;
@@ -1303,6 +1432,11 @@ function handleClick(event) {
       commit("Course deleted", () => deleteCourse(course.id));
       break;
     }
+    case "manage-sort":
+      ui.manageSort = actionElement.dataset.sort === "az" ? "az" : "manual";
+      resetManageInteraction();
+      renderManageDialog();
+      break;
     case "filter-courses":
       ui.dashboardFilter = actionElement.dataset.filter;
       renderApp();
@@ -1365,8 +1499,85 @@ function handleInput(event) {
   if (error) error.remove();
 }
 
+function handleReorderKeydown(event, handle) {
+  if (!manageDialog.open || !canReorderActive()) return;
+  const courseId = handle.dataset.courseId;
+  const lifted = Boolean(ui.manageKeyboard && ui.manageKeyboard.courseId === courseId);
+
+  if (event.key === " " || event.key === "Enter") {
+    event.preventDefault();
+    if (!lifted) {
+      ui.manageKeyboard = {
+        courseId,
+        order: activeCourses().map((course) => course.id)
+      };
+      renderManageDialog();
+      focusReorderHandle(courseId);
+      return;
+    }
+
+    const order = ui.manageKeyboard.order;
+    ui.manageKeyboard = null;
+    const current = activeCourses().map((course) => course.id);
+    const currentIds = new Set(current);
+    const orderIds = new Set(order);
+    const valid = order.length === current.length
+      && order.every((courseIdInOrder) => currentIds.has(courseIdInOrder))
+      && current.every((courseIdInOrder) => orderIds.has(courseIdInOrder));
+
+    if (!valid) {
+      renderManageDialog();
+      return;
+    }
+
+    const changed = order.some((courseIdInOrder, index) => courseIdInOrder !== current[index]);
+    if (changed) {
+      commit("Course order updated", () => applyActiveOrder(order));
+    } else {
+      renderManageDialog();
+      focusReorderHandle(courseId);
+    }
+    return;
+  }
+
+  if (event.key === "Escape" && lifted) {
+    event.preventDefault();
+    ui.manageKeyboard = null;
+    renderManageDialog();
+    focusReorderHandle(courseId);
+    return;
+  }
+
+  if ((event.key === "ArrowUp" || event.key === "ArrowDown") && lifted) {
+    event.preventDefault();
+    const order = [...ui.manageKeyboard.order];
+    const from = order.indexOf(courseId);
+    const to = from + (event.key === "ArrowUp" ? -1 : 1);
+    if (from < 0 || to < 0 || to >= order.length) return;
+    order.splice(from, 1);
+    order.splice(to, 0, courseId);
+    ui.manageKeyboard.order = order;
+    renderManageDialog();
+    focusReorderHandle(courseId);
+  }
+}
+
+function focusReorderHandle(courseId) {
+  window.requestAnimationFrame(() => {
+    const handle = document.querySelector(`[data-reorder-handle][data-course-id="${courseId}"]`);
+    if (handle) handle.focus();
+  });
+}
+
 function handleKeydown(event) {
-  if (isTypingTarget(event.target) || event.isComposing) return;
+  const target = event.target instanceof Element ? event.target : document.body;
+  if (isTypingTarget(target) || event.isComposing) return;
+
+  const handle = target.closest("[data-reorder-handle]");
+  if (handle && [" ", "Enter", "Escape", "ArrowUp", "ArrowDown"].includes(event.key)) {
+    handleReorderKeydown(event, handle);
+    return;
+  }
 
   if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "z") {
     event.preventDefault();
@@ -1375,12 +1586,106 @@ function handleKeydown(event) {
   }
 }
 
+function clearManageDropIndicators() {
+  manageContent.querySelectorAll(".drop-before, .drop-after").forEach((row) => {
+    row.classList.remove("drop-before", "drop-after");
+  });
+}
+
+function clearManageDragState() {
+  ui.manageDrag = null;
+  clearManageDropIndicators();
+  manageContent.querySelectorAll(".is-dragging").forEach((row) => row.classList.remove("is-dragging"));
+}
+
+function handleDragStart(event) {
+  if (!manageDialog.open || !canReorderActive() || ui.manageKeyboard) return;
+  const handle = event.target instanceof Element ? event.target.closest("[data-reorder-handle]") : null;
+  if (!handle) return;
+  const row = handle.closest(".course-manage-row");
+  if (!row) return;
+
+  ui.manageDrag = { courseId: handle.dataset.courseId, insertion: null };
+  row.classList.add("is-dragging");
+  event.dataTransfer.effectAllowed = "move";
+  try {
+    event.dataTransfer.setData("text/plain", handle.dataset.courseId);
+  } catch (error) {
+    // Some browsers reject custom data; the drag still works without it.
+  }
+  try {
+    event.dataTransfer.setDragImage(row, 18, 18);
+  } catch (error) {
+    // The drag still works without a custom image.
+  }
+}
+
+function handleDragOver(event) {
+  if (!manageDialog.open || !ui.manageDrag) return;
+  const list = event.target instanceof Element ? event.target.closest(".course-manage-list") : null;
+  if (!list || !list.querySelector("[data-reorder-handle]")) return;
+
+  event.preventDefault();
+  event.dataTransfer.dropEffect = "move";
+  clearManageDropIndicators();
+
+  const rows = [...list.querySelectorAll(".course-manage-row")];
+  let insertion = rows.length;
+  for (let index = 0; index < rows.length; index += 1) {
+    const rect = rows[index].getBoundingClientRect();
+    if (event.clientY < rect.top + rect.height / 2) {
+      insertion = index;
+      break;
+    }
+  }
+
+  ui.manageDrag.insertion = insertion;
+  if (insertion < rows.length) rows[insertion].classList.add("drop-before");
+  else if (rows.length > 0) rows[rows.length - 1].classList.add("drop-after");
+}
+
+function handleDrop(event) {
+  if (!manageDialog.open || !ui.manageDrag) return;
+  const list = event.target instanceof Element ? event.target.closest(".course-manage-list") : null;
+  if (!list || !list.querySelector("[data-reorder-handle]")) return;
+
+  event.preventDefault();
+  const drag = ui.manageDrag;
+  clearManageDragState();
+
+  const active = activeCourses();
+  const from = active.findIndex((course) => course.id === drag.courseId);
+  if (from < 0) return;
+
+  let insertion = Number.isInteger(drag.insertion) ? drag.insertion : active.length;
+  if (from < insertion) insertion -= 1;
+
+  const order = active.map((course) => course.id);
+  order.splice(from, 1);
+  order.splice(Math.max(0, Math.min(insertion, order.length)), 0, drag.courseId);
+
+  if (order.every((courseId, index) => courseId === active[index].id)) {
+    renderManageDialog();
+    return;
+  }
+
+  commit("Course order updated", () => applyActiveOrder(order));
+}
+
+function handleDragEnd() {
+  clearManageDragState();
+}
+
 /* Startup */
 
 document.addEventListener("click", handleClick);
 document.addEventListener("submit", handleSubmit);
 document.addEventListener("input", handleInput);
 document.addEventListener("keydown", handleKeydown);
+document.addEventListener("dragstart", handleDragStart);
+document.addEventListener("dragover", handleDragOver);
+document.addEventListener("drop", handleDrop);
+document.addEventListener("dragend", handleDragEnd);
 
 manageDialog.addEventListener("close", () => {
   ui.editingCourseId = null;
@@ -1388,6 +1693,8 @@ manageDialog.addEventListener("close", () => {
   ui.editingColor = null;
   ui.newCourseName = "";
   ui.manageError = null;
+  ui.manageSort = "manual";
+  resetManageInteraction();
   manageContent.innerHTML = "";
 });
 
