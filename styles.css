@@ -302,6 +302,7 @@ input[type="text"]:focus { outline: 2px solid var(--accent-soft); border-color: 
   box-shadow: 0 30px 100px rgba(0, 0, 0, .28);
 }
 .app-dialog.day-dialog { width: min(560px, calc(100vw - 32px)); }
+.app-dialog.adopt-dialog { width: min(520px, calc(100vw - 32px)); }
 .app-dialog::backdrop { background: rgba(0, 0, 0, .45); }
 .dialog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
 .dialog-head h2 { margin-top: 4px; font-size: 23px; letter-spacing: -.03em; }
@@ -341,6 +342,7 @@ input[type="text"]:focus { outline: 2px solid var(--accent-soft); border-color: 
 .edit-course-actions { display: flex; gap: 6px; margin-top: 9px; }
 .dialog-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 20px; flex-wrap: wrap; }
 .data-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.adopt-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 20px; }
 .empty-inline { color: var(--muted); font-size: 12px; padding: 10px 0; }
 
 /* Day editor */

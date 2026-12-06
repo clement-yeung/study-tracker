@@ -80,6 +80,12 @@
       : null;
   }
 
+  async function readFileDocument(handle) {
+    const file = await handle.getFile();
+    const text = await file.text();
+    return text.trim() === "" ? undefined : JSON.parse(text);
+  }
+
   function writeLocal(savedDocument) {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(savedDocument));
@@ -240,18 +246,22 @@
     await runHandleTransaction("readwrite", (store) => store.delete(HANDLE_KEY));
   }
 
-  async function activateConnection(handle, savedDocument) {
+  async function rememberConnection(handle, savedAt) {
     fileHandle = handle;
-    lastSavedAt = savedDocument.savedAt;
+    lastSavedAt = savedAt;
     mode = FILE_CONNECTED;
     pausedReason = null;
-    writeLocal(savedDocument);
     try {
       await storeHandle(handle);
       clearDisconnected();
     } catch (error) {
       // The connection still works for this session if the handle cannot be stored.
     }
+  }
+
+  async function activateConnection(handle, savedDocument) {
+    writeLocal(savedDocument);
+    await rememberConnection(handle, savedAtOf(savedDocument));
   }
 
   async function restore() {
@@ -305,8 +315,7 @@
 
       let fileDocument = null;
       try {
-        const file = await handle.getFile();
-        fileDocument = JSON.parse(await file.text());
+        fileDocument = await readFileDocument(handle);
       } catch (error) {
         const unreadable = !(error instanceof SyntaxError);
         mode = FILE_PAUSED;
@@ -351,7 +360,7 @@
     }
   }
 
-  async function connect(value) {
+  async function connect(value, chooseExisting) {
     if (!isSupported()) return { ok: false, reason: "unsupported" };
 
     let handle;
@@ -368,6 +377,35 @@
     }
 
     if (!handle) return { ok: false, reason: "cancelled" };
+    const fileName = handle.name || "data file";
+
+    let fileDocument = null;
+    try {
+      const parsed = await readFileDocument(handle);
+      if (parsed !== undefined && !isDocument(parsed)) {
+        return { ok: false, reason: "invalid", message: "That file is not a Study Tracker data file. Choose one or an empty file." };
+      }
+      if (parsed !== undefined) fileDocument = parsed;
+    } catch (error) {
+      // A newly created file does not exist until it is first written.
+      if (error instanceof SyntaxError) {
+        return { ok: false, reason: "invalid", message: "That file is not valid JSON. Choose a Study Tracker file or an empty one." };
+      }
+      if (!error || error.name !== "NotFoundError") {
+        return { ok: false, reason: "failed", message: "Could not read the data file." };
+      }
+    }
+
+    if (fileDocument !== null) {
+      const choice = typeof chooseExisting === "function"
+        ? await chooseExisting({ fileName })
+        : "cancel";
+      if (choice === "cancel") return { ok: false, reason: "cancelled" };
+      if (choice === "load") {
+        await rememberConnection(handle, savedAtOf(fileDocument));
+        return { ok: true, fileName, adopted: true, document: fileDocument };
+      }
+    }
 
     const savedDocument = stamp(value);
     try {
@@ -377,7 +415,7 @@
     }
 
     await activateConnection(handle, savedDocument);
-    return { ok: true, fileName: handle.name || "data file" };
+    return { ok: true, fileName };
   }
 
   async function reconnect(value) {

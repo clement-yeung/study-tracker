@@ -10,6 +10,8 @@ const manageDialog = document.getElementById("manage-dialog");
 const manageContent = document.getElementById("manage-content");
 const dayDialog = document.getElementById("day-dialog");
 const dayContent = document.getElementById("day-content");
+const adoptDialog = document.getElementById("adopt-dialog");
+const adoptContent = document.getElementById("adopt-content");
 const importInput = document.getElementById("import-input");
 
 const ui = {
@@ -1050,7 +1052,7 @@ function renderDayDialog() {
 /* Backup */
 
 async function connectDataFile() {
-  const result = await window.StudyStorage.connect(data);
+  const result = await window.StudyStorage.connect(data, chooseFileAdoption);
   if (!result.ok) {
     if (result.reason === "unsupported") {
       showNotice("This browser cannot choose a data file.");
@@ -1059,8 +1061,52 @@ async function connectDataFile() {
     }
     return;
   }
+  if (result.adopted && result.document) {
+    const adopted = sanitizeData(result.document);
+    commit("Data file loaded", () => {
+      data = adopted;
+      return true;
+    });
+    return;
+  }
   renderManageDialog();
   showNotice(`Saving study data to ${result.fileName}.`);
+}
+
+function chooseFileAdoption({ fileName }) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (choice) => {
+      if (settled) return;
+      settled = true;
+      adoptDialog.removeEventListener("close", handleClose);
+      if (adoptDialog.open) adoptDialog.close();
+      adoptContent.innerHTML = "";
+      resolve(choice);
+    };
+    const handleClose = () => finish("cancel");
+
+    adoptContent.innerHTML = `
+      <div class="dialog-head">
+        <div>
+          <div class="eyebrow">Data file</div>
+          <h2>${escapeHtml(fileName)} already has study data</h2>
+        </div>
+      </div>
+      <p class="hint">Load the file to replace the data in this browser, or overwrite the file with the current data. Loading can be undone.</p>
+      <div class="adopt-actions">
+        <button class="button primary" data-choice="load">Load file data</button>
+        <button class="button" data-choice="overwrite">Overwrite file</button>
+        <button class="button ghost" data-choice="cancel">Cancel</button>
+      </div>
+    `;
+
+    adoptContent.querySelectorAll("[data-choice]").forEach((button) => {
+      button.addEventListener("click", () => finish(button.dataset.choice));
+    });
+    adoptDialog.addEventListener("close", handleClose);
+    adoptDialog.showModal();
+  });
 }
 
 async function reconnectDataFile() {
@@ -1146,12 +1192,8 @@ function closeDayDialog() {
 }
 
 function handleClick(event) {
-  if (event.target === manageDialog) {
-    closeManageDialog();
-    return;
-  }
-  if (event.target === dayDialog) {
-    closeDayDialog();
+  if (event.target === manageDialog || event.target === dayDialog || event.target === adoptDialog) {
+    event.target.close();
     return;
   }
 

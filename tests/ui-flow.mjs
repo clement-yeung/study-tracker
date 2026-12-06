@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -153,10 +153,14 @@ try {
   }
 
   async function readDataFile() {
+    return readNamedFile("study-data.json");
+  }
+
+  async function readNamedFile(name) {
     return evaluate(`(async () => {
       try {
         const root = await navigator.storage.getDirectory();
-        const handle = await root.getFileHandle('study-data.json');
+        const handle = await root.getFileHandle(${JSON.stringify(name)});
         return await (await handle.getFile()).text();
       } catch {
         return '';
@@ -165,13 +169,63 @@ try {
   }
 
   async function writeDataFile(text) {
+    return writeNamedFile("study-data.json", text);
+  }
+
+  async function writeNamedFile(name, text) {
     await evaluate(`(async () => {
       const root = await navigator.storage.getDirectory();
-      const handle = await root.getFileHandle('study-data.json', { create: true });
+      const handle = await root.getFileHandle(${JSON.stringify(name)}, { create: true });
       const writable = await handle.createWritable();
       await writable.write(${JSON.stringify(text)});
       await writable.close();
     })()`);
+  }
+
+  async function waitForExportDownload() {
+    for (let attempt = 0; attempt < 120; attempt += 1) {
+      const names = readdirSync(downloadsDir).filter((name) => name.endsWith(".json"));
+      for (const name of names) {
+        try {
+          const text = readFileSync(join(downloadsDir, name), "utf8");
+          JSON.parse(text);
+          return text;
+        } catch {}
+      }
+      await sleep(50);
+    }
+    throw new Error("Export download did not appear");
+  }
+
+  async function useFilePicker(name) {
+    await evaluate(`(async () => {
+      const root = await navigator.storage.getDirectory();
+      window.__pickedFileHandle = await root.getFileHandle(${JSON.stringify(name)});
+      window.StudyStorage.pickFile = () => Promise.resolve(window.__pickedFileHandle);
+    })()`);
+  }
+
+  async function chooseAdoption(choice) {
+    await waitFor("Boolean(document.querySelector('#adopt-dialog')?.open)", "adoption dialog");
+    await evaluate(`document.querySelector('#adopt-dialog [data-choice="${choice}"]').click()`);
+    await waitFor("!document.querySelector('#adopt-dialog')?.open", "adoption dialog close");
+  }
+
+  async function assertMirroredFile(name, label) {
+    let state = null;
+    for (let attempt = 0; attempt < 80; attempt += 1) {
+      state = await readMirror(name);
+      if (state.local && state.file && state.same) break;
+      await sleep(50);
+    }
+    assert(state.local, `${label}: browser storage has no study document`);
+    assert(state.file, `${label}: ${name} has no study document`);
+    assert(state.local.version === 2, `${label}: browser storage document version is ${state.local.version}`);
+    assert(typeof state.local.savedAt === "number", `${label}: browser storage document has no savedAt`);
+    assert(state.file.version === 2, `${label}: ${name} document version is ${state.file.version}`);
+    assert(typeof state.file.savedAt === "number", `${label}: ${name} document has no savedAt`);
+    assert(state.same, `${label}: browser storage and ${name} diverged`);
+    return state;
   }
 
   await send("Runtime.enable");
@@ -198,40 +252,41 @@ try {
     storageWarning: document.querySelector('.storage-warning')?.textContent.trim(),
     dayDialogOpen: document.querySelector('#day-dialog')?.open,
     manageDialogOpen: document.querySelector('#manage-dialog')?.open,
+    adoptDialogOpen: document.querySelector('#adopt-dialog')?.open,
+    adoptText: document.querySelector('#adopt-dialog')?.textContent.replace(/\\s+/g, ' ').trim(),
     connectAction: Boolean(document.querySelector('[data-action="connect-file"]')),
     reconnectAction: Boolean(document.querySelector('[data-action="reconnect-file"]')),
     disconnectAction: Boolean(document.querySelector('[data-action="disconnect-file"]')),
     manageFooter: document.querySelector('.dialog-foot .muted')?.textContent.trim()
   }))()`;
 
-  const mirror = `(async () => {
-    let fileText = '';
-    try {
-      const root = await navigator.storage.getDirectory();
-      const handle = await root.getFileHandle('study-data.json');
-      fileText = await (await handle.getFile()).text();
-    } catch {}
-    let file = null;
-    try { file = fileText ? JSON.parse(fileText) : null; } catch {}
-    let local = null;
-    try { local = window.StudyStorage.load(); } catch {}
-    return {
-      fileText,
-      file,
-      local,
-      same: Boolean(file && local) && JSON.stringify(file) === JSON.stringify(local)
-    };
-  })()`;
+  function mirrorExpression(name) {
+    return `(async () => {
+      let fileText = '';
+      try {
+        const root = await navigator.storage.getDirectory();
+        const handle = await root.getFileHandle(${JSON.stringify(name)});
+        fileText = await (await handle.getFile()).text();
+      } catch {}
+      let file = null;
+      try { file = fileText ? JSON.parse(fileText) : null; } catch {}
+      let local = null;
+      try { local = window.StudyStorage.load(); } catch {}
+      return {
+        fileText,
+        file,
+        local,
+        same: Boolean(file && local) && JSON.stringify(file) === JSON.stringify(local)
+      };
+    })()`;
+  }
+
+  async function readMirror(name) {
+    return evaluate(mirrorExpression(name));
+  }
 
   async function assertMirrored(label) {
-    const state = await evaluate(mirror);
-    assert(state.local, `${label}: browser storage has no study document`);
-    assert(state.file, `${label}: data file has no study document`);
-    assert(state.local.version === 2, `${label}: browser storage document version is ${state.local.version}`);
-    assert(typeof state.local.savedAt === "number", `${label}: browser storage document has no savedAt`);
-    assert(state.file.version === 2, `${label}: data file document version is ${state.file.version}`);
-    assert(typeof state.file.savedAt === "number", `${label}: data file document has no savedAt`);
-    assert(state.same, `${label}: browser storage and data file diverged`);
+    const state = await assertMirroredFile("study-data.json", label);
     return state;
   }
 
@@ -338,7 +393,7 @@ try {
   results.connected = await evaluate(snapshot);
   assert(!results.connected.connectAction, "Connect action still appeared after connecting");
   assert(results.connected.manageFooter?.includes("study-data.json"), `Footer did not name the connected file: ${results.connected.manageFooter}`);
-  const connectedState = await evaluate(mirror);
+  const connectedState = await readMirror("study-data.json");
   assert(connectedState.fileText.startsWith("{\n  "), "Connected file is not pretty-printed JSON");
   assert(connectedState.fileText === JSON.stringify(connectedState.file, null, 2), "Connected file is not the exported-backup shape");
   assert(connectedState.same, "Connecting did not write the current data to both stores");
@@ -488,6 +543,8 @@ try {
   await sleep(100);
   results.exported = await evaluate(snapshot);
   assert(results.exported.toast?.includes("Backup downloaded"), "Export did not report success");
+  const exportedBackupText = await waitForExportDownload();
+  const exportedBackup = JSON.parse(exportedBackupText);
 
   const now = new Date();
   const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
@@ -713,6 +770,7 @@ try {
     "browser-only before connecting the failing handle"
   );
   await evaluate("document.querySelector('[data-action=\"connect-file\"]').click()");
+  await chooseAdoption("overwrite");
   await waitFor(
     "Boolean(document.querySelector('.dialog-foot .muted')?.textContent.includes('and in study-data.json'))",
     "failing handle connected through the UI"
@@ -814,6 +872,7 @@ try {
   );
   await evaluate("window.StudyStorage.pickFile = () => Promise.resolve(window.__restoreFileHandle)");
   await evaluate("document.querySelector('[data-action=\"connect-file\"]').click()");
+  await chooseAdoption("overwrite");
   await waitFor(
     "Boolean(document.querySelector('.dialog-foot .muted')?.textContent.includes('and in study-data.json'))",
     "real handle restored"
@@ -886,6 +945,169 @@ try {
   assert(results.afterDisconnectReload.total === "2h", `Expected 2h after disconnect and reload, got ${results.afterDisconnectReload.total}`);
   assert(!results.afterDisconnectReload.reconnectAction, "Reconnect action appeared after disconnect reload");
   assert(!results.afterDisconnectReload.manageFooter?.includes("study-data.json"), "Reload reconnected after disconnect");
+
+  // Adoption scenarios start from the browser-only baseline left by the disconnect flow.
+  const baselineBeforeAdoption = await evaluate(`({
+    total: document.querySelector('.summary strong')?.textContent.trim(),
+    stored: localStorage.getItem('study-tracker:v1'),
+    footer: document.querySelector('.dialog-foot .muted')?.textContent.trim()
+  })`);
+  assert(baselineBeforeAdoption.total === "2h", `Adoption baseline expected 2h, got ${baselineBeforeAdoption.total}`);
+  const baselineParsed = JSON.parse(baselineBeforeAdoption.stored);
+
+  const adoptionDocument = {
+    version: 2,
+    savedAt: Date.now() + 60000,
+    courses: [
+      { id: "course-adopted", name: "Adopted", color: "#a855f7", status: "active", createdAt: 100 }
+    ],
+    days: {
+      [today]: { "course-adopted": 3 }
+    }
+  };
+
+  // Cancelling the load-versus-overwrite choice changes nothing.
+  await writeNamedFile("adopt-cancel.json", JSON.stringify(adoptionDocument, null, 2));
+  await useFilePicker("adopt-cancel.json");
+  const cancelFileBefore = await readNamedFile("adopt-cancel.json");
+  await evaluate("document.querySelector('[data-action=\"connect-file\"]').click()");
+  await chooseAdoption("cancel");
+  await sleep(100);
+  results.adoptionCancelled = await evaluate(snapshot);
+  assert(!results.adoptionCancelled.adoptDialogOpen, "Adoption choice stayed open after cancelling");
+  assert(results.adoptionCancelled.connectAction, "Cancelling the choice connected the file");
+  assert(!results.adoptionCancelled.disconnectAction, "Cancelling the choice changed the connection status");
+  assert(results.adoptionCancelled.manageFooter === baselineBeforeAdoption.footer, `Cancelling the choice changed the footer: ${results.adoptionCancelled.manageFooter}`);
+  assert(
+    (await evaluate("localStorage.getItem('study-tracker:v1')")) === baselineBeforeAdoption.stored,
+    "Cancelling the choice changed browser storage"
+  );
+  assert((await readNamedFile("adopt-cancel.json")) === cancelFileBefore, "Cancelling the choice wrote the file");
+
+  // Closing the choice without a button (Escape or backdrop) also leaves everything unchanged.
+  await evaluate("document.querySelector('[data-action=\"connect-file\"]').click()");
+  await waitFor("Boolean(document.querySelector('#adopt-dialog')?.open)", "close-path adoption dialog");
+  await evaluate("document.querySelector('#adopt-dialog').close()");
+  await waitFor("!document.querySelector('#adopt-dialog')?.open", "close-path adoption dialog close");
+  await sleep(100);
+  const afterCloseCancel = await evaluate(snapshot);
+  assert(afterCloseCancel.connectAction, "Closing the choice connected the file");
+  assert(!afterCloseCancel.disconnectAction, "Closing the choice changed the connection status");
+  assert(afterCloseCancel.manageFooter === baselineBeforeAdoption.footer, "Closing the choice changed the footer");
+  assert(
+    (await evaluate("localStorage.getItem('study-tracker:v1')")) === baselineBeforeAdoption.stored,
+    "Closing the choice changed browser storage"
+  );
+  assert((await readNamedFile("adopt-cancel.json")) === cancelFileBefore, "Closing the choice wrote the file");
+
+  // A file that is not valid JSON is reported and left untouched.
+  const invalidAdoptionText = "{ this is not json";
+  await writeNamedFile("adopt-invalid.json", invalidAdoptionText);
+  await useFilePicker("adopt-invalid.json");
+  await evaluate("document.querySelector('[data-action=\"connect-file\"]').click()");
+  await waitFor(
+    "Boolean(document.querySelector('.toast')?.textContent.includes('not valid JSON'))",
+    "invalid adoption message"
+  );
+  results.adoptionInvalid = await evaluate(snapshot);
+  assert(!results.adoptionInvalid.adoptDialogOpen, "Invalid file opened the load-versus-overwrite choice");
+  assert(results.adoptionInvalid.connectAction, "Invalid file connected");
+  assert(
+    (await evaluate("localStorage.getItem('study-tracker:v1')")) === baselineBeforeAdoption.stored,
+    "Invalid file changed browser storage"
+  );
+  assert((await readNamedFile("adopt-invalid.json")) === invalidAdoptionText, "Invalid file was overwritten");
+
+  // Valid JSON that is not a study document is refused rather than silently overwritten.
+  const nonStudyText = '{"hello":"world"}';
+  await writeNamedFile("adopt-non-study.json", nonStudyText);
+  await useFilePicker("adopt-non-study.json");
+  await evaluate("document.querySelector('[data-action=\"connect-file\"]').click()");
+  await waitFor(
+    "Boolean(document.querySelector('.toast')?.textContent.includes('not a Study Tracker data file'))",
+    "non-study adoption message"
+  );
+  results.adoptionNonStudy = await evaluate(snapshot);
+  assert(!results.adoptionNonStudy.adoptDialogOpen, "Non-study file opened the load-versus-overwrite choice");
+  assert(results.adoptionNonStudy.connectAction, "Non-study file connected");
+  assert(
+    (await evaluate("localStorage.getItem('study-tracker:v1')")) === baselineBeforeAdoption.stored,
+    "Non-study file changed browser storage"
+  );
+  assert((await readNamedFile("adopt-non-study.json")) === nonStudyText, "Non-study file was overwritten");
+
+  // A valid existing file offers both choices; overwriting replaces it with the current data.
+  await writeNamedFile("adopt-overwrite.json", JSON.stringify(adoptionDocument, null, 2));
+  await useFilePicker("adopt-overwrite.json");
+  await evaluate("document.querySelector('[data-action=\"connect-file\"]').click()");
+  await waitFor("Boolean(document.querySelector('#adopt-dialog')?.open)", "overwrite adoption dialog");
+  const overwriteChoice = await evaluate(snapshot);
+  assert(overwriteChoice.adoptText?.includes("adopt-overwrite.json"), `Choice did not name the file: ${overwriteChoice.adoptText}`);
+  assert(overwriteChoice.adoptText?.includes("Load"), `Choice did not offer loading: ${overwriteChoice.adoptText}`);
+  assert(overwriteChoice.adoptText?.includes("Overwrite"), `Choice did not offer overwriting: ${overwriteChoice.adoptText}`);
+  await evaluate("document.querySelector('#adopt-dialog [data-choice=\"overwrite\"]').click()");
+  await waitFor("!document.querySelector('#adopt-dialog')?.open", "overwrite adoption close");
+  await waitFor(
+    "Boolean(document.querySelector('.dialog-foot .muted')?.textContent.includes('adopt-overwrite.json'))",
+    "overwrite adoption footer"
+  );
+  results.adoptionOverwrite = await evaluate(snapshot);
+  assert(results.adoptionOverwrite.total === "2h", `Overwrite changed current data: ${results.adoptionOverwrite.total}`);
+  assert(!results.adoptionOverwrite.manageRows.some((row) => row.includes("Adopted")), "Overwrite adopted the file's data");
+  const overwrittenLocal = await evaluate("StudyStorage.load()");
+  assert(
+    JSON.stringify(overwrittenLocal.courses) === JSON.stringify(baselineParsed.courses),
+    "Overwrite changed the current courses"
+  );
+  assert(
+    JSON.stringify(overwrittenLocal.days) === JSON.stringify(baselineParsed.days),
+    "Overwrite changed the current days"
+  );
+  await assertMirroredFile("adopt-overwrite.json", "after overwriting an existing file");
+
+  await evaluate("document.querySelector('[data-action=\"disconnect-file\"]').click()");
+  await waitFor(
+    "Boolean(document.querySelector('[data-action=\"connect-file\"]'))",
+    "browser-only before adopting a backup"
+  );
+
+  // An exported backup can be adopted directly, replacing both stores; undo restores the prior data.
+  await writeNamedFile("adopt-export.json", exportedBackupText);
+  const exportedBlocks = Object.values(exportedBackup.days?.[today] || {}).reduce(
+    (sum, count) => sum + Number(count || 0),
+    0
+  );
+  const exportedTotal = formatBlocks(exportedBlocks);
+  await useFilePicker("adopt-export.json");
+  await evaluate("document.querySelector('[data-action=\"connect-file\"]').click()");
+  await chooseAdoption("load");
+  await waitFor(
+    `document.querySelector('.summary strong')?.textContent.trim() === ${JSON.stringify(exportedTotal)}`,
+    `adopted export total ${exportedTotal}`
+  );
+  results.adoptionLoad = await evaluate(snapshot);
+  assert(results.adoptionLoad.manageFooter?.includes("adopt-export.json"), `Adopted footer did not name the export file: ${results.adoptionLoad.manageFooter}`);
+  const adoptedState = await assertMirroredFile("adopt-export.json", "after adopting an exported backup");
+  assert(
+    JSON.stringify(adoptedState.local.courses) === JSON.stringify(exportedBackup.courses),
+    "Adopted export courses did not replace the current data"
+  );
+  assert(results.adoptionLoad.total === exportedTotal, `Adopted export rendered ${results.adoptionLoad.total}, expected ${exportedTotal}`);
+
+  await evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', metaKey: true, bubbles: true }))`);
+  await waitFor(
+    "document.querySelector('.summary strong')?.textContent.trim() === '2h'",
+    "undo of adopted export"
+  );
+  const undoneState = await assertMirroredFile("adopt-export.json", "after undoing the adopted export");
+  assert(
+    JSON.stringify(undoneState.local.courses) === JSON.stringify(baselineParsed.courses),
+    "Undo did not restore the pre-adoption courses"
+  );
+  assert(
+    JSON.stringify(undoneState.local.days) === JSON.stringify(baselineParsed.days),
+    "Undo did not restore the pre-adoption days"
+  );
 
   results.errors = errors;
   results.consoleErrors = consoleErrors;
