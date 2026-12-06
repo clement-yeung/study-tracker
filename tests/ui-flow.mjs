@@ -16,6 +16,15 @@ function assert(condition, message) {
   if (!condition) throw new Error(message);
 }
 
+function formatBlocks(blocks) {
+  const minutes = blocks * 30;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  if (hours === 0) return `${rest}m`;
+  if (rest === 0) return `${hours}h`;
+  return `${hours}h ${rest}m`;
+}
+
 async function waitForServer() {
   for (let attempt = 0; attempt < 80; attempt += 1) {
     try {
@@ -610,6 +619,206 @@ try {
   await assertMirrored("after reconnect");
   await send("Page.removeScriptToEvaluateOnNewDocument", { identifier: permissionScript.identifier });
 
+  // Several quick changes settle on one valid file with exactly the final count.
+  const totalBlocksExpression = `((doc) => {
+    if (!doc || !doc.days) return -1;
+    return Object.values(doc.days).reduce(
+      (total, day) => total + Object.values(day).reduce((sum, count) => sum + Number(count || 0), 0),
+      0
+    );
+  })`;
+  const beforeRapid = await evaluate(`(() => {
+    const local = window.StudyStorage.load();
+    return { blocks: ${totalBlocksExpression}(local) };
+  })()`);
+  const rapidClicks = 7;
+  const expectedRapidBlocks = beforeRapid.blocks + rapidClicks;
+  await evaluate(`(() => {
+    for (let index = 0; index < ${rapidClicks}; index += 1) {
+      const button = [...document.querySelectorAll('[data-action="log-block"]')]
+        .find((element) => element.getAttribute('aria-label').includes('Chemistry'));
+      if (!button) throw new Error('Chemistry log button is missing');
+      button.click();
+    }
+  })()`);
+  const rapidResult = await waitFor(`(async () => {
+    let file = null;
+    try {
+      const root = await navigator.storage.getDirectory();
+      const handle = await root.getFileHandle('study-data.json');
+      file = JSON.parse(await (await handle.getFile()).text());
+    } catch {
+      return null;
+    }
+    const local = window.StudyStorage.load();
+    if (${totalBlocksExpression}(file) !== ${expectedRapidBlocks}) return null;
+    if (${totalBlocksExpression}(local) !== ${expectedRapidBlocks}) return null;
+    return { file, local };
+  })()`, "rapid changes to reach the data file");
+  assert(rapidResult.file.version === 2, "Rapid changes left a malformed data file");
+  await assertMirrored("after rapid changes");
+  results.rapidChanges = await evaluate(snapshot);
+  const expectedRapidLabel = formatBlocks(expectedRapidBlocks);
+  assert(results.rapidChanges.total === expectedRapidLabel, `Rapid changes rendered ${results.rapidChanges.total}, expected ${expectedRapidLabel}`);
+
+  // Supply a failing handle through the storage boundary's picker seam. It delegates
+  // to the real file until told to fail, so failures still exercise the real file.
+  await evaluate(`(async () => {
+    const root = await navigator.storage.getDirectory();
+    const real = await root.getFileHandle('study-data.json');
+    window.__failureFileHandle = {
+      name: real.name,
+      queryPermission: (options) => real.queryPermission(options),
+      requestPermission: (options) => {
+        if (sessionStorage.getItem('study-deny-reconnect') === '1') {
+          return Promise.resolve('denied');
+        }
+        return real.requestPermission(options);
+      },
+      getFile: () => real.getFile(),
+      createWritable: async (...args) => {
+        const failure = sessionStorage.getItem('study-fail-file-write');
+        if (failure === 'create') {
+          throw new Error('simulated createWritable failure');
+        }
+        const writable = await real.createWritable(...args);
+        if (failure !== 'write' && failure !== 'close') return writable;
+        return {
+          write: async (text) => {
+            if (failure === 'write') {
+              await writable.write(text.slice(0, Math.max(1, Math.floor(text.length / 2))));
+              throw new Error('simulated write failure');
+            }
+            return writable.write(text);
+          },
+          close: async () => {
+            if (failure === 'close') throw new Error('simulated close failure');
+            return writable.close();
+          },
+          abort: () => writable.abort()
+        };
+      }
+    };
+    window.StudyStorage.pickFile = () => Promise.resolve(window.__failureFileHandle);
+    sessionStorage.setItem('study-fail-file-write', '0');
+    sessionStorage.removeItem('study-deny-reconnect');
+  })()`);
+  await evaluate("document.querySelector('[data-action=\"disconnect-file\"]').click()");
+  await waitFor(
+    "Boolean(document.querySelector('[data-action=\"connect-file\"]'))",
+    "browser-only before connecting the failing handle"
+  );
+  await evaluate("document.querySelector('[data-action=\"connect-file\"]').click()");
+  await waitFor(
+    "Boolean(document.querySelector('.dialog-foot .muted')?.textContent.includes('and in study-data.json'))",
+    "failing handle connected through the UI"
+  );
+  await evaluate("sessionStorage.setItem('study-fail-file-write', 'write')");
+  const writeProbe = `(async () => {
+    let fileText = '';
+    try {
+      const root = await navigator.storage.getDirectory();
+      const handle = await root.getFileHandle('study-data.json');
+      fileText = await (await handle.getFile()).text();
+    } catch {}
+    const local = window.StudyStorage.load();
+    return {
+      warning: document.querySelector('.storage-warning')?.textContent.replace(/\\s+/g, ' ').trim(),
+      footer: document.querySelector('.dialog-foot .muted')?.textContent.replace(/\\s+/g, ' ').trim(),
+      localBlocks: ${totalBlocksExpression}(local),
+      localSavedAt: local.savedAt,
+      fileText
+    };
+  })()`;
+  const beforeWriteFailure = await evaluate(writeProbe);
+  await sleep(20);
+  await evaluate(`(() => {
+    const button = [...document.querySelectorAll('[data-action="log-block"]')]
+      .find((element) => element.getAttribute('aria-label').includes('Chemistry'));
+    button.click();
+  })()`);
+  await waitFor(
+    "Boolean(document.querySelector('.storage-warning')?.textContent.includes('could not be written'))",
+    "write failure warning"
+  );
+  const writeFailure = await evaluate(writeProbe);
+  assert(writeFailure.warning?.includes("could not be written"), `Write failure warning missing: ${writeFailure.warning}`);
+  assert(writeFailure.footer?.includes("study-data.json needs reconnecting"), `Write failure footer did not show paused sync: ${writeFailure.footer}`);
+  assert(writeFailure.localBlocks === beforeWriteFailure.localBlocks + 1, "Write failure did not save the change in the browser");
+  assert(writeFailure.localSavedAt > beforeWriteFailure.localSavedAt, "Write failure did not update the browser save time");
+  assert(writeFailure.fileText === beforeWriteFailure.fileText, "Write failure changed the data file");
+
+  // Logging continues while paused, and repeated failed reconnects stay contained.
+  await evaluate(`(() => {
+    const button = [...document.querySelectorAll('[data-action="log-block"]')]
+      .find((element) => element.getAttribute('aria-label').includes('Chemistry'));
+    button.click();
+  })()`);
+  await sleep(100);
+  const duringWritePause = await evaluate(writeProbe);
+  assert(duringWritePause.localBlocks === beforeWriteFailure.localBlocks + 2, "Logging was blocked while file sync was paused");
+  assert(duringWritePause.warning?.includes("could not be written"), "Paused write warning disappeared after more logging");
+  assert(duringWritePause.fileText === beforeWriteFailure.fileText, "Paused file sync still wrote the data file");
+
+  for (const failure of ["create", "close"]) {
+    await evaluate(`sessionStorage.setItem('study-fail-file-write', '${failure}')`);
+    await evaluate("document.querySelector('[data-action=\"reconnect-file\"]').click()");
+    await sleep(150);
+  }
+  const repeatedWriteFailure = await evaluate(`(() => ({
+    warning: document.querySelector('.storage-warning')?.textContent.replace(/\\s+/g, ' ').trim()
+  }))()`);
+  assert(repeatedWriteFailure.warning?.includes("could not be written"), "Repeated write failures hid the warning");
+
+  // Reconnecting asks for permission again, then writes the current data and resumes.
+  await evaluate("sessionStorage.setItem('study-fail-file-write', '0')");
+  await evaluate("sessionStorage.setItem('study-deny-reconnect', '1')");
+  await evaluate("document.querySelector('[data-action=\"reconnect-file\"]').click()");
+  await waitFor(
+    "Boolean(document.querySelector('.storage-warning')?.textContent.includes('File access'))",
+    "permission re-request warning"
+  );
+  const deniedRecovery = await evaluate(writeProbe);
+  assert(deniedRecovery.warning?.includes("File access"), "Reconnecting did not request file permission again");
+  assert(deniedRecovery.fileText === beforeWriteFailure.fileText, "Denied recovery changed the data file");
+  assert(deniedRecovery.localBlocks === beforeWriteFailure.localBlocks + 2, "Denied recovery lost browser data");
+
+  await evaluate("sessionStorage.removeItem('study-deny-reconnect')");
+  await evaluate("document.querySelector('[data-action=\"reconnect-file\"]').click()");
+  await waitFor("!document.querySelector('.storage-warning')", "write failure recovery");
+  await assertMirrored("after recovering from a write failure");
+  const recoveredWrite = await evaluate(`(() => {
+    const local = window.StudyStorage.load();
+    return {
+      total: document.querySelector('.summary strong')?.textContent.trim(),
+      footer: document.querySelector('.dialog-foot .muted')?.textContent.replace(/\\s+/g, ' ').trim(),
+      blocks: ${totalBlocksExpression}(local)
+    };
+  })()`);
+  assert(recoveredWrite.blocks === beforeWriteFailure.localBlocks + 2, "Recovery did not write the current data");
+  assert(recoveredWrite.footer?.includes("and in study-data.json"), `Recovery footer did not show file sync resumed: ${recoveredWrite.footer}`);
+
+  // Restore a real remembered handle for the remaining reload scenarios.
+  await evaluate(`(async () => {
+    const root = await navigator.storage.getDirectory();
+    window.__restoreFileHandle = await root.getFileHandle('study-data.json');
+  })()`);
+  await evaluate("document.querySelector('[data-action=\"disconnect-file\"]').click()");
+  await waitFor(
+    "Boolean(document.querySelector('[data-action=\"connect-file\"]'))",
+    "browser-only before restoring the real handle"
+  );
+  await evaluate("window.StudyStorage.pickFile = () => Promise.resolve(window.__restoreFileHandle)");
+  await evaluate("document.querySelector('[data-action=\"connect-file\"]').click()");
+  await waitFor(
+    "Boolean(document.querySelector('.dialog-foot .muted')?.textContent.includes('and in study-data.json'))",
+    "real handle restored"
+  );
+  await assertMirrored("after restoring the real file handle");
+
+  assert(errors.length === 0, `Write failures leaked runtime errors: ${errors.join("; ")}`);
+  assert(consoleErrors.length === 0, `Write failures leaked console errors: ${consoleErrors.join("; ")}`);
+
   // An invalid remembered file is left untouched and falls back to browser data.
   const invalidText = "{ not valid json";
   await writeDataFile(invalidText);
@@ -624,6 +833,19 @@ try {
   await evaluate("document.querySelector('[data-action=\"reconnect-file\"]').click()");
   await waitFor("!document.querySelector('.storage-warning')", "invalid file recovery");
   await assertMirrored("after recovering from an invalid file");
+
+  // Reset to the imported baseline so the disconnect scenario starts from known data.
+  await evaluate("window.confirm = () => true");
+  await evaluate(`(() => {
+    const file = new File([${JSON.stringify(JSON.stringify(backup))}], 'backup.json', { type: 'application/json' });
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    const input = document.querySelector('#import-input');
+    input.files = transfer.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await sleep(300);
+  await assertMirrored("after resetting to the imported baseline");
 
   // Disconnecting returns to browser-only and stops further file writes.
   await evaluate("document.querySelector('[data-action=\"open-manage\"]').click()");

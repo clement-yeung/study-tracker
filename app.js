@@ -1362,6 +1362,10 @@ importInput.addEventListener("change", () => {
 
 renderApp();
 
+window.StudyStorage.onWriteFailure(() => {
+  renderAll();
+});
+
 window.StudyStorage.restore()
   .then((result) => {
     if (!result) return;

@@ -26,6 +26,7 @@
   let restoring = false;
   let savedDuringRestore = false;
   let databasePromise = null;
+  let writeFailureListener = null;
 
   function browserPickFile() {
     return window.showSaveFilePicker({
@@ -125,12 +126,34 @@
   }
 
   async function writeFile(handle, text) {
-    const writable = await handle.createWritable();
+    let writable = null;
     try {
+      writable = await handle.createWritable();
       await writable.write(text);
-    } finally {
       await writable.close();
+    } catch (error) {
+      if (writable !== null) {
+        try {
+          await writable.abort();
+        } catch (abortError) {
+          // The original write failure is the useful one to report.
+        }
+      }
+      throw error;
     }
+  }
+
+  function notifyWriteFailure() {
+    if (writeFailureListener === null) return;
+    try {
+      writeFailureListener();
+    } catch (error) {
+      // A rendering listener must not stop persistence or recovery.
+    }
+  }
+
+  function onWriteFailure(listener) {
+    writeFailureListener = typeof listener === "function" ? listener : null;
   }
 
   function scheduleFileWrite(handle, savedDocument) {
@@ -153,7 +176,12 @@
         await writeFile(handle, serialize(savedDocument));
       }
     } catch (error) {
-      // Ticket 04 adds paused-state recovery. The next save retries the file.
+      if (mode === FILE_CONNECTED) {
+        pendingWrite = null;
+        mode = FILE_PAUSED;
+        pausedReason = PAUSED_WRITE;
+        notifyWriteFailure();
+      }
     } finally {
       writing = false;
       if (pendingWrite !== null && mode === FILE_CONNECTED) {
@@ -378,6 +406,7 @@
     } catch (error) {
       mode = FILE_PAUSED;
       pausedReason = PAUSED_WRITE;
+      notifyWriteFailure();
       return { ok: false, reason: "failed", message: "Could not write the data file." };
     }
 
@@ -423,6 +452,7 @@
     restore,
     exportDocument,
     status,
+    onWriteFailure,
     isSupported,
     pickFile: typeof window.showSaveFilePicker === "function" ? browserPickFile : null
   };
