@@ -420,10 +420,26 @@ function renderAll() {
   if (dayDialog.open) renderDayDialog();
 }
 
+function renderStorageWarning() {
+  const status = window.StudyStorage.status();
+  if (status.failed) {
+    return `<div class="storage-warning">Changes are not being saved to this browser. Export a backup when possible.</div>`;
+  }
+  if (status.mode !== "file-paused") return "";
+
+  const fileName = status.fileName ? escapeHtml(status.fileName) : "the data file";
+  const reason = status.pausedReason === "permission"
+    ? `File access to ${fileName} is paused.`
+    : status.pausedReason === "invalid"
+      ? `File sync to ${fileName} is paused because it does not contain valid study data.`
+      : status.pausedReason === "write"
+        ? `File sync to ${fileName} is paused because it could not be written.`
+        : `File sync to ${fileName} is paused because it could not be read.`;
+  return `<div class="storage-warning">${reason} Changes are saving in this browser only. <button class="text-button" data-action="reconnect-file">Reconnect</button></div>`;
+}
+
 function renderApp() {
-  const warning = window.StudyStorage.status().failed
-    ? `<div class="storage-warning">Changes are not being saved to this browser. Export a backup when possible.</div>`
-    : "";
+  const warning = renderStorageWarning();
   appRoot.innerHTML = `
     ${renderHeader()}
     ${warning}
@@ -810,21 +826,31 @@ function renderManageDialog() {
       <div class="data-actions">
         <button class="button small" data-action="export-data">Export backup</button>
         <button class="button small" data-action="import-data">Import backup</button>
-        ${renderConnectAction(storageStatus)}
+        ${renderFileActions(storageStatus)}
       </div>
       <span class="muted">${renderStorageSummary(storageStatus)}</span>
     </div>
   `;
 }
 
-function renderConnectAction(status) {
-  if (!status.supported || status.mode !== "browser-only") return "";
-  return `<button class="button small" data-action="connect-file">Connect data file</button>`;
+function renderFileActions(status) {
+  if (!status.supported) return "";
+  if (status.mode === "browser-only") {
+    return `<button class="button small" data-action="connect-file">Connect data file</button>`;
+  }
+  const reconnect = status.mode === "file-paused"
+    ? `<button class="button small" data-action="reconnect-file">Reconnect data file</button>`
+    : "";
+  return `${reconnect}<button class="button small" data-action="disconnect-file">Disconnect data file</button>`;
 }
 
 function renderStorageSummary(status) {
   if (status.mode === "file-connected" && status.fileName) {
     return `${totalBlocks()} blocks saved in this browser and in ${escapeHtml(status.fileName)}`;
+  }
+  if (status.mode === "file-paused") {
+    const fileName = status.fileName ? escapeHtml(status.fileName) : "The data file";
+    return `${totalBlocks()} blocks saved in this browser. ${fileName} needs reconnecting.`;
   }
   return `${totalBlocks()} blocks saved in this browser`;
 }
@@ -1037,6 +1063,25 @@ async function connectDataFile() {
   showNotice(`Saving study data to ${result.fileName}.`);
 }
 
+async function reconnectDataFile() {
+  const result = await window.StudyStorage.reconnect(data);
+  if (!result.ok) {
+    if (result.reason !== "cancelled") {
+      showNotice(result.message || "Could not reconnect that data file.");
+    }
+    renderAll();
+    return;
+  }
+  renderAll();
+  showNotice(`Saving study data to ${result.fileName}.`);
+}
+
+async function disconnectDataFile() {
+  await window.StudyStorage.disconnect();
+  renderAll();
+  showNotice("Disconnected from the data file. Changes are saved in this browser.");
+}
+
 function exportData() {
   try {
     const savedDocument = window.StudyStorage.exportDocument(data);
@@ -1223,6 +1268,12 @@ function handleClick(event) {
     case "connect-file":
       connectDataFile();
       break;
+    case "reconnect-file":
+      reconnectDataFile();
+      break;
+    case "disconnect-file":
+      disconnectDataFile();
+      break;
     case "export-data":
       exportData();
       break;
@@ -1310,6 +1361,22 @@ importInput.addEventListener("change", () => {
 });
 
 renderApp();
+
+window.StudyStorage.restore()
+  .then((result) => {
+    if (!result) return;
+    if (result.adopted && result.document) {
+      data = sanitizeData(result.document);
+      renderAll();
+      return;
+    }
+    if (result.mode !== "browser-only") {
+      renderAll();
+    }
+  })
+  .catch(() => {
+    renderAll();
+  });
 
 window.setInterval(() => {
   const key = todayKey();

@@ -34,7 +34,7 @@ There is no build step or account. Data is stored in `localStorage` for that bro
 - **Manage courses** supports adding, renaming, recolouring, archiving, restoring, and deleting courses with no recorded blocks. Archived courses keep their history but cannot receive new blocks.
 - **Undo / redo** covers every data change during the current session with `⌘Z` / `Ctrl+Z` and `⌘⇧Z` / `Ctrl+Shift+Z`. Destructive actions ask for confirmation.
 - **Backups** export and import JSON from the Manage courses dialog.
-- **Data file** connects a JSON file from Manage courses. The current data is written immediately, then every change is mirrored to both the browser and the file. Browsers without a file picker stay browser-only.
+- **Data file** connects a JSON file from Manage courses. The current data is written immediately, then every change is mirrored to both the browser and the file. Reopening the app reconnects when the browser still allows access; if permission was revoked or the file is unusable, sync pauses and offers reconnect. Disconnect returns to browser-only storage. Browsers without a file picker stay browser-only.
 
 ## Files
 

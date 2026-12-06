@@ -82,6 +82,7 @@ h3 { font-size: 13px; letter-spacing: -.01em; }
   background: var(--danger-soft); color: var(--danger);
   font-size: 11px; font-weight: 650; text-align: center;
 }
+.storage-warning .text-button { margin-left: 8px; color: inherit; }
 .eyebrow {
   color: var(--muted); font-size: 10px; font-weight: 800;
   letter-spacing: .13em; text-transform: uppercase;

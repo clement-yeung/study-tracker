@@ -123,14 +123,53 @@ try {
     throw new Error("Page did not load");
   }
 
+  async function waitFor(expression, label) {
+    let last = null;
+    for (let attempt = 0; attempt < 120; attempt += 1) {
+      try {
+        last = await evaluate(expression);
+        if (last) return last;
+      } catch {}
+      await sleep(50);
+    }
+    throw new Error(`Timed out waiting for ${label}: ${JSON.stringify(last)}`);
+  }
+
+  async function reloadPage() {
+    await evaluate("location.reload()");
+    await sleep(250);
+    await waitReady();
+  }
+
+  async function readDataFile() {
+    return evaluate(`(async () => {
+      try {
+        const root = await navigator.storage.getDirectory();
+        const handle = await root.getFileHandle('study-data.json');
+        return await (await handle.getFile()).text();
+      } catch {
+        return '';
+      }
+    })()`);
+  }
+
+  async function writeDataFile(text) {
+    await evaluate(`(async () => {
+      const root = await navigator.storage.getDirectory();
+      const handle = await root.getFileHandle('study-data.json', { create: true });
+      const writable = await handle.createWritable();
+      await writable.write(${JSON.stringify(text)});
+      await writable.close();
+    })()`);
+  }
+
   await send("Runtime.enable");
   await send("Page.enable");
   await waitReady();
 
   // Start from empty browser storage so the flow is deterministic.
-  await evaluate("localStorage.clear(); location.reload();");
-  await sleep(250);
-  await waitReady();
+  await evaluate("localStorage.clear()");
+  await reloadPage();
 
   const snapshot = `(() => ({
     total: document.querySelector('.summary strong')?.textContent.trim(),
@@ -147,11 +186,18 @@ try {
     dayDialogOpen: document.querySelector('#day-dialog')?.open,
     manageDialogOpen: document.querySelector('#manage-dialog')?.open,
     connectAction: Boolean(document.querySelector('[data-action="connect-file"]')),
+    reconnectAction: Boolean(document.querySelector('[data-action="reconnect-file"]')),
+    disconnectAction: Boolean(document.querySelector('[data-action="disconnect-file"]')),
     manageFooter: document.querySelector('.dialog-foot .muted')?.textContent.trim()
   }))()`;
 
-  const mirror = `(() => {
-    const fileText = window.__file ? window.__file.content : '';
+  const mirror = `(async () => {
+    let fileText = '';
+    try {
+      const root = await navigator.storage.getDirectory();
+      const handle = await root.getFileHandle('study-data.json');
+      fileText = await (await handle.getFile()).text();
+    } catch {}
     let file = null;
     try { file = fileText ? JSON.parse(fileText) : null; } catch {}
     let local = null;
@@ -237,19 +283,11 @@ try {
   assert(!results.unsupportedBrowser.connectAction, "Connect action appeared without a file picker");
   assert(results.unsupportedBrowser.manageFooter?.endsWith("blocks saved in this browser"), "Browser-only footer changed");
 
-  // Supply a fake file handle through the storage boundary's picker seam.
-  await evaluate(`(() => {
-    window.__file = { name: 'study-data.json', content: '' };
-    window.__fileHandle = {
-      name: 'study-data.json',
-      async createWritable() {
-        return {
-          async write(text) { window.__file.content = text; },
-          async close() {}
-        };
-      }
-    };
-    window.StudyStorage.pickFile = () => Promise.resolve(window.__fileHandle);
+  // Supply a real file handle through the storage boundary's picker seam.
+  await evaluate(`(async () => {
+    const root = await navigator.storage.getDirectory();
+    window.__realFileHandle = await root.getFileHandle('study-data.json', { create: true });
+    window.StudyStorage.pickFile = () => Promise.resolve(window.__realFileHandle);
   })()`);
   await evaluate("document.querySelector('[data-action=\"close-manage\"]').click()");
   await sleep(80);
@@ -261,9 +299,9 @@ try {
   // Cancelling the picker changes nothing.
   const beforeCancel = await evaluate(`({
     stored: localStorage.getItem('study-tracker:v1'),
-    file: window.__file.content,
     footer: document.querySelector('.dialog-foot .muted')?.textContent.trim()
   })`);
+  beforeCancel.file = await readDataFile();
   await evaluate(`window.StudyStorage.pickFile = async () => {
     const error = new Error('cancelled');
     error.name = 'AbortError';
@@ -273,15 +311,15 @@ try {
   await sleep(150);
   const afterCancel = await evaluate(`({
     stored: localStorage.getItem('study-tracker:v1'),
-    file: window.__file.content,
     footer: document.querySelector('.dialog-foot .muted')?.textContent.trim()
   })`);
+  afterCancel.file = await readDataFile();
   assert(afterCancel.stored === beforeCancel.stored, "Cancelling the picker changed browser storage");
   assert(afterCancel.file === beforeCancel.file, "Cancelling the picker wrote the file");
   assert(afterCancel.footer === beforeCancel.footer, "Cancelling the picker changed the footer");
 
   // Connecting writes the current data immediately and names the file in the footer.
-  await evaluate("window.StudyStorage.pickFile = () => Promise.resolve(window.__fileHandle)");
+  await evaluate("window.StudyStorage.pickFile = () => Promise.resolve(window.__realFileHandle)");
   await evaluate("document.querySelector('[data-action=\"connect-file\"]').click()");
   await sleep(200);
   results.connected = await evaluate(snapshot);
@@ -464,8 +502,11 @@ try {
   await assertMirrored("after importing a timestamp-less backup");
 
   // The connected data file is itself a valid backup.
-  await evaluate(`(() => {
-    const file = new File([window.__file.content], 'study-data.json', { type: 'application/json' });
+  await evaluate(`(async () => {
+    const root = await navigator.storage.getDirectory();
+    const handle = await root.getFileHandle('study-data.json');
+    const text = await (await handle.getFile()).text();
+    const file = new File([text], 'study-data.json', { type: 'application/json' });
     const transfer = new DataTransfer();
     transfer.items.add(file);
     const input = document.querySelector('#import-input');
@@ -478,18 +519,147 @@ try {
   assert(results.reimportedFile.toast?.includes("Backup imported"), "Data file was not accepted by the import action");
   await assertMirrored("after importing the data file");
 
-  // Reload and confirm the imported document persists.
+  // Reload and confirm the file connection and imported document restore.
   await evaluate("document.querySelector('[data-action=\"close-manage\"]').click()");
   await sleep(80);
-  await evaluate("location.reload()");
-  await sleep(250);
-  await waitReady();
+  await reloadPage();
+  await evaluate("document.querySelector('[data-action=\"open-manage\"]').click()");
+  await waitFor(
+    "Boolean(document.querySelector('.dialog-foot .muted')?.textContent.includes('study-data.json'))",
+    "restored file footer"
+  );
   results.afterReload = await evaluate(snapshot);
   assert(results.afterReload.total === "1h 30m", `Expected reloaded total 1h 30m, got ${results.afterReload.total}`);
   assert(results.afterReload.activeRows.some((row) => row.includes("Chemistry")), "Reloaded data did not render Chemistry");
   assert(results.afterReload.activeRows.some((row) => row.includes("Physics") && row.includes("Archived")), "Reloaded data did not render archived Physics");
-  results.afterReloadStorage = await evaluate("StudyStorage.status()");
-  assert(results.afterReloadStorage.mode === "browser-only", `Reload left a broken file connection state: ${results.afterReloadStorage.mode}`);
+  assert(results.afterReload.manageFooter?.includes("study-data.json"), `Restored footer did not name the file: ${results.afterReload.manageFooter}`);
+  assert(!results.afterReload.connectAction, "Connect action appeared after restoring the file");
+  assert(results.afterReload.disconnectAction, "Disconnect action is missing after restoring the file");
+  await evaluate("document.querySelector('[data-action=\"close-manage\"]').click()");
+  await sleep(80);
+
+  // When the file has the newer saved-at timestamp, it wins on restore.
+  const localBeforeFileWins = await evaluate("StudyStorage.load()");
+  const fileDocument = JSON.parse(await readDataFile());
+  fileDocument.savedAt = Math.max(fileDocument.savedAt || 0, localBeforeFileWins.savedAt || 0) + 10000;
+  fileDocument.courses.push({
+    id: "course-file-winner",
+    name: "File Winner",
+    color: "#65a30d",
+    status: "active",
+    createdAt: Date.now() + 1
+  });
+  await writeDataFile(JSON.stringify(fileDocument, null, 2));
+  await reloadPage();
+  await waitFor(
+    "Boolean([...document.querySelectorAll('.ledger tbody tr')].find((row) => row.textContent.includes('File Winner')))",
+    "newer file document"
+  );
+  results.afterFileWins = await evaluate(snapshot);
+  assert(results.afterFileWins.activeRows.some((row) => row.includes("File Winner")), "Newer file document was not rendered");
+  const adoptedLocal = await evaluate("StudyStorage.load()");
+  assert(adoptedLocal.savedAt === fileDocument.savedAt, "Newer file savedAt was not adopted into browser storage");
+  assert(adoptedLocal.courses.some((course) => course.name === "File Winner"), "Newer file courses were not adopted");
+
+  // Missing permission keeps browser data and shows the paused state with reconnect.
+  const permissionScript = await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(() => {
+      const proto = FileSystemFileHandle.prototype;
+      const originalQuery = proto.queryPermission;
+      const originalRequest = proto.requestPermission;
+      proto.queryPermission = function (options) {
+        if (sessionStorage.getItem('study-deny-file-permission') === '1') return Promise.resolve('denied');
+        return originalQuery.call(this, options);
+      };
+      proto.requestPermission = function (options) {
+        if (sessionStorage.getItem('study-deny-file-permission') === '1') return Promise.resolve('denied');
+        return originalRequest.call(this, options);
+      };
+    })();`
+  });
+  await evaluate("sessionStorage.setItem('study-deny-file-permission', '1')");
+  await reloadPage();
+  await waitFor(
+    "Boolean(document.querySelector('.storage-warning')?.textContent.includes('paused'))",
+    "paused warning"
+  );
+  results.permissionDenied = await evaluate(snapshot);
+  assert(results.permissionDenied.activeRows.some((row) => row.includes("File Winner")), "Browser data did not render while file permission was denied");
+  assert(results.permissionDenied.reconnectAction, "Paused state has no reconnect action");
+  assert(results.permissionDenied.storageWarning?.includes("paused"), `Paused warning missing: ${results.permissionDenied.storageWarning}`);
+  await evaluate("document.querySelector('[data-action=\"open-manage\"]').click()");
+  await waitFor(
+    "Boolean(document.querySelector('.dialog-foot .muted')?.textContent.includes('study-data.json'))",
+    "paused footer"
+  );
+  results.permissionDeniedManage = await evaluate(snapshot);
+  assert(results.permissionDeniedManage.manageFooter?.includes("study-data.json"), `Paused footer did not name the file: ${results.permissionDeniedManage.manageFooter}`);
+  assert(results.permissionDeniedManage.reconnectAction, "Paused footer has no reconnect action");
+  assert(results.permissionDeniedManage.disconnectAction, "Paused footer has no disconnect action");
+
+  // Reconnecting after permission is restored resumes file sync.
+  await evaluate("sessionStorage.removeItem('study-deny-file-permission')");
+  await evaluate("document.querySelector('[data-action=\"reconnect-file\"]').click()");
+  await waitFor(
+    "!document.querySelector('.storage-warning') && Boolean(document.querySelector('.dialog-foot .muted')?.textContent.includes('and in study-data.json'))",
+    "reconnected footer"
+  );
+  results.reconnected = await evaluate(snapshot);
+  assert(!results.reconnected.storageWarning, `Paused warning remained after reconnect: ${results.reconnected.storageWarning}`);
+  assert(results.reconnected.manageFooter?.includes("study-data.json"), `Reconnected footer did not name the file: ${results.reconnected.manageFooter}`);
+  await assertMirrored("after reconnect");
+  await send("Page.removeScriptToEvaluateOnNewDocument", { identifier: permissionScript.identifier });
+
+  // An invalid remembered file is left untouched and falls back to browser data.
+  const invalidText = "{ not valid json";
+  await writeDataFile(invalidText);
+  await reloadPage();
+  await waitFor(
+    "Boolean(document.querySelector('.storage-warning')?.textContent.includes('valid study data'))",
+    "invalid file warning"
+  );
+  results.invalidFile = await evaluate(snapshot);
+  assert(results.invalidFile.activeRows.some((row) => row.includes("File Winner")), "Invalid file did not fall back to browser data");
+  assert((await readDataFile()) === invalidText, "Invalid file was overwritten during restore");
+  await evaluate("document.querySelector('[data-action=\"reconnect-file\"]').click()");
+  await waitFor("!document.querySelector('.storage-warning')", "invalid file recovery");
+  await assertMirrored("after recovering from an invalid file");
+
+  // Disconnecting returns to browser-only and stops further file writes.
+  await evaluate("document.querySelector('[data-action=\"open-manage\"]').click()");
+  await sleep(100);
+  await evaluate("document.querySelector('[data-action=\"disconnect-file\"]').click()");
+  await waitFor(
+    "Boolean(document.querySelector('.dialog-foot .muted')?.textContent.endsWith('blocks saved in this browser'))",
+    "browser-only footer"
+  );
+  results.disconnected = await evaluate(snapshot);
+  assert(results.disconnected.connectAction, "Browser-only mode did not offer a new file connection");
+  assert(!results.disconnected.disconnectAction, "Disconnect action remained after disconnecting");
+  assert(results.disconnected.manageFooter?.endsWith("blocks saved in this browser"), `Browser-only footer changed: ${results.disconnected.manageFooter}`);
+  const localBeforeDisconnectChange = await evaluate("StudyStorage.load()");
+  const fileBeforeDisconnectChange = await readDataFile();
+  await evaluate("document.querySelector('[data-action=\"close-manage\"]').click()");
+  await sleep(80);
+  await evaluate(`(() => {
+    [...document.querySelectorAll('[data-action="log-block"]')]
+      .find((button) => button.getAttribute('aria-label').includes('Chemistry'))
+      .click();
+  })()`);
+  await sleep(150);
+  const localAfterDisconnectChange = await evaluate("StudyStorage.load()");
+  assert(localAfterDisconnectChange.savedAt > localBeforeDisconnectChange.savedAt, "Change after disconnect did not persist to browser storage");
+  assert((await readDataFile()) === fileBeforeDisconnectChange, "Change after disconnect still wrote the file");
+  await reloadPage();
+  await evaluate("document.querySelector('[data-action=\"open-manage\"]').click()");
+  await waitFor(
+    "Boolean(document.querySelector('.dialog-foot .muted')?.textContent.endsWith('blocks saved in this browser'))",
+    "browser-only footer after reload"
+  );
+  results.afterDisconnectReload = await evaluate(snapshot);
+  assert(results.afterDisconnectReload.total === "2h", `Expected 2h after disconnect and reload, got ${results.afterDisconnectReload.total}`);
+  assert(!results.afterDisconnectReload.reconnectAction, "Reconnect action appeared after disconnect reload");
+  assert(!results.afterDisconnectReload.manageFooter?.includes("study-data.json"), "Reload reconnected after disconnect");
 
   results.errors = errors;
   results.consoleErrors = consoleErrors;
