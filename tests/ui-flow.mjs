@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -43,6 +43,8 @@ const server = spawn(join(repoRoot, "start"), [String(appPort)], {
 });
 
 const profile = mkdtempSync(join(tmpdir(), "study-tracker-flow-"));
+const downloadsDir = join(profile, "downloads");
+mkdirSync(downloadsDir, { recursive: true });
 let chrome;
 let ws;
 
@@ -174,6 +176,8 @@ try {
 
   await send("Runtime.enable");
   await send("Page.enable");
+  // Keep exports out of the user's real Downloads folder; the profile is deleted at the end.
+  await send("Page.setDownloadBehavior", { behavior: "allow", downloadPath: downloadsDir });
   await waitReady();
 
   // Start from empty browser storage so the flow is deterministic.
