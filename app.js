@@ -1,4 +1,3 @@
-const STORAGE_KEY = "study-tracker:v1";
 const PALETTE = [
   "#6366f1", "#14b8a6", "#f59e0b", "#f43f5e",
   "#3b82f6", "#a855f7", "#65a30d", "#f97316"
@@ -25,7 +24,6 @@ const ui = {
   dayDate: null
 };
 
-let storageFailed = false;
 let data = loadData();
 let undoStack = [];
 let redoStack = [];
@@ -313,23 +311,12 @@ function sanitizeData(input) {
 }
 
 function loadData() {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return emptyData();
-    return sanitizeData(JSON.parse(raw));
-  } catch (error) {
-    storageFailed = true;
-    return emptyData();
-  }
+  const stored = window.StudyStorage.load();
+  return stored === null ? emptyData() : sanitizeData(stored);
 }
 
 function persist() {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-    storageFailed = false;
-  } catch (error) {
-    storageFailed = true;
-  }
+  window.StudyStorage.save(data);
 }
 
 function cloneData() {
@@ -429,7 +416,7 @@ function renderAll() {
 }
 
 function renderApp() {
-  const warning = storageFailed
+  const warning = window.StudyStorage.status().failed
     ? `<div class="storage-warning">Changes are not being saved to this browser. Export a backup when possible.</div>`
     : "";
   appRoot.innerHTML = `

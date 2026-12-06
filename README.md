@@ -12,6 +12,16 @@ From this folder:
 
 That serves the app at `http://localhost:8000` and opens it in your browser. Pass a different port with `./start 9000`. Stop it with `Ctrl+C`.
 
+## Verify
+
+Run the headless UI flow check:
+
+```bash
+node tests/ui-flow.mjs
+```
+
+It starts its own local server and Chrome, exercises the main flows, and exits non-zero if the UI or browser storage breaks. Set `STUDY_TRACKER_PORT` or `CDP_PORT` to avoid port conflicts.
+
 You can also open `index.html` directly, but serving avoids browsers that block `localStorage` for local files.
 
 There is no build step or account. Data is stored in `localStorage` for that browser and URL.
@@ -29,7 +39,9 @@ There is no build step or account. Data is stored in `localStorage` for that bro
 
 - `index.html` — page shell and dialogs.
 - `styles.css` — all styling, including light and dark mode.
-- `app.js` — state, storage, rendering, and interactions.
+- `storage.js` — the single persistence boundary for reading and writing study data.
+- `app.js` — state, rendering, and interactions; it saves and loads through `storage.js`.
+- `tests/ui-flow.mjs` — headless Chrome flow check for the real UI.
 - `start` — local server launcher.
 - `GLOSSARY.md` — shared domain language.
 - `docs/adr/` — decisions behind storage, course archiving, undo, and block shape.
