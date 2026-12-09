@@ -1,0 +1,72 @@
+{
+  "version": 2,
+  "savedAt": 1796797441305,
+  "courses": [
+    {
+      "id": "5e28578a-c412-49a1-8e4c-05437bfa14b5",
+      "name": "CHBE 220",
+      "color": "#6366f1",
+      "status": "active",
+      "createdAt": 1796535470816,
+      "sortOrder": 0
+    },
+    {
+      "id": "b42acb8a-0142-4ddd-8b67-878df788e56b",
+      "name": "CHBE 241",
+      "color": "#14b8a6",
+      "status": "active",
+      "createdAt": 1796535548333,
+      "sortOrder": 1
+    },
+    {
+      "id": "d30d8c6c-10f9-411f-9f45-3058b9d4585e",
+      "name": "CHBE 201",
+      "color": "#f59e0b",
+      "status": "active",
+      "createdAt": 1796535571355,
+      "sortOrder": 5
+    },
+    {
+      "id": "6b15db4f-0e39-4aba-b0f7-4c31df15cb92",
+      "name": "CHEM 250",
+      "color": "#f43f5e",
+      "status": "active",
+      "createdAt": 1796535585997,
+      "sortOrder": 2
+    },
+    {
+      "id": "4838b5f4-8d34-4f4f-af0f-6f3dcead2a10",
+      "name": "CHEM 260",
+      "color": "#3b82f6",
+      "status": "active",
+      "createdAt": 1796535595291,
+      "sortOrder": 3
+    },
+    {
+      "id": "1aa8eea1-5720-4da2-bd83-31582b797681",
+      "name": "MATH 253",
+      "color": "#a855f7",
+      "status": "active",
+      "createdAt": 1796535598160,
+      "sortOrder": 4
+    }
+  ],
+  "days": {
+    "2026-12-05": {
+      "4838b5f4-8d34-4f4f-af0f-6f3dcead2a10": 1
+    },
+    "2026-12-06": {
+      "4838b5f4-8d34-4f4f-af0f-6f3dcead2a10": 2,
+      "b42acb8a-0142-4ddd-8b67-878df788e56b": 10
+    },
+    "2026-12-07": {
+      "b42acb8a-0142-4ddd-8b67-878df788e56b": 7,
+      "6b15db4f-0e39-4aba-b0f7-4c31df15cb92": 2
+    },
+    "2026-12-08": {
+      "b42acb8a-0142-4ddd-8b67-878df788e56b": 5,
+      "6b15db4f-0e39-4aba-b0f7-4c31df15cb92": 5,
+      "1aa8eea1-5720-4da2-bd83-31582b797681": 1
+    }
+  }
+}
